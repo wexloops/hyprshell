@@ -1,0 +1,10 @@
+design/media/
+__pycache__/
+target/
+tools/*.png
+tools/hg.log
+target-next/
+target-dist/
+release/
+tools/persist/
+tools/regress/
