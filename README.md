@@ -6,6 +6,10 @@ HYPRSHELL takes over your monitor with a single gap-free layout of rounded tiles
 
 It's written in Rust on [gpui](https://www.gpui.rs), the GPU UI framework behind the Zed editor.
 
+**Made for ultrawide monitors.** HYPRSHELL shines on 32:9 and 21:9 screens. A 5120x1440 monitor holds a row of real 16:9 tiles side by side, with terminals, agents and media all live at once and no window ever stacked behind another. One wide screen does the work of a multi-monitor setup without the seams.
+
+![HYPRSHELL on a 5120x1440 ultrawide](docs/images/ultrawide.png)
+
 ![HYPRSHELL](docs/images/hero.png)
 
 ## What it does

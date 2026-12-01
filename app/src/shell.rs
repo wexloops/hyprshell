@@ -1273,7 +1273,8 @@ impl Shell {
         self.config.weather = Some(crate::apps::Place { name: "Los Angeles".into(), lat: 34.05, lon: -118.24 });
         self.config.dock_autohide = false;
         self.hold_dock = true;
-        let term_a = self.focus.unwrap_or(1);
+        // Both terminals made here: the startup terminal arrives later, once the host answers.
+        let Some(term_a) = self.spawn_terminal_tile(window, cx) else { return };
         let term_b = self.spawn_terminal_tile(window, cx);
         let ag = self.add_widget(Widget::Agents);
         let vf = self.add_widget(Widget::Viewfinder);

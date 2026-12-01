@@ -220,7 +220,12 @@ fn main() {
 
         let db = display.bounds();
         let bounds = if args.test_window {
-            Bounds { origin: point(db.origin.x + px(40.0), db.origin.y + px(40.0)), size: size(px(test_w(db.size.width.into())), px(test_h())) }
+            // Inset 40 px, less when the test size is close to the display's (a full-screen press
+            // capture must fit, or the window falls back to a default size).
+            let (w, h) = (test_w(db.size.width.into()), test_h());
+            let inset = |room: f32| px(room.clamp(0.0, 40.0));
+            let origin = point(db.origin.x + inset(f32::from(db.size.width) - w), db.origin.y + inset(f32::from(db.size.height) - h));
+            Bounds { origin, size: size(px(w), px(h)) }
         } else {
             db
         };
