@@ -28,6 +28,10 @@ mod connect;
 mod host;
 mod terms;
 mod showcase;
+mod glass;
+mod palette;
+mod spaces;
+mod sprites;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -178,17 +182,19 @@ fn main() {
         }
         _ => {}
     }
-    apps::migrate_old_dirs();
+    let args = parse_args();
+    if !args.test_window {
+        apps::migrate_old_dirs();
+    }
     install_panic_log();
     wsl::detect_async();
     // An autostart entry from an earlier build points at the old exe: move it to this one.
-    if sys::autostart_command(sys::OLD_AUTOSTART_NAME).is_some() {
+    if !args.test_window && sys::autostart_command(sys::OLD_AUTOSTART_NAME).is_some() {
         sys::set_autostart(sys::OLD_AUTOSTART_NAME, None);
         if let Ok(exe) = std::env::current_exe() {
             sys::set_autostart(sys::AUTOSTART_NAME, Some(&exe));
         }
     }
-    let args = parse_args();
     if args.dummy {
         run_dummy();
         return;
@@ -197,6 +203,12 @@ fn main() {
         // Already running (maybe hidden on the Windows desktop): bring that copy forward.
         let _ = control::call("show", serde_json::Value::Null);
         return;
+    }
+    if !args.test_window {
+        // Windows an earlier run still held when it was killed: hand them back first.
+        if winmgr::recover_from_last_run() > 0 {
+            sys::show_taskbars();
+        }
     }
     if args.test_window {
         // Lets PrintWindow capture the frame for automated screenshots.
@@ -241,27 +253,58 @@ fn main() {
                     kind: WindowKind::Normal,
                     is_movable: false,
                     is_resizable: false,
-                    is_minimizable: true,
+                    // A desktop does not minimize: Win+D or Win+M would strand it (and drag every tile off screen).
+                    is_minimizable: false,
                     display_id: Some(display.id()),
                     window_background: WindowBackgroundAppearance::Opaque,
                     app_id: Some("HYPRGRPH.HYPRSHELL".into()),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| Shell::new(opts, window, cx)),
+                |window, cx| {
+                    let shell = cx.new(|cx| Shell::new(opts, window, cx));
+                    cx.new(|cx| sprites::Root::new(shell, cx))
+                },
             )
             .expect("open window");
 
+        // Tests run out of sight: the window sits far off any display (it still paints, and
+        // PrintWindow still captures it), so nothing pops up while someone is working.
+        if dev_flag("--offscreen") {
+            let _ = handle.update(cx, |root, _, cx| {
+                if let Some(h) = root.shell.read(cx).hwnd {
+                    let (_, _, w, hh) = winmgr::window_rect(h);
+                    winmgr::move_to(h, (-30000, -30000, w, hh));
+                }
+            });
+        }
+
+        // The shell's heartbeat: window events, control commands, dock reveal, animation pace.
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(Duration::from_millis(20)).await;
+            // A beat can fail while Windows runs a nested message loop with the window in use.
+            // Skip that one: stopping here would leave a shell that never answers again.
+            let _ = handle.update(cx, |root, window, cx| root.shell.clone().update(cx, |s, cx| s.poll(window, cx)));
+        })
+        .detach();
+
+        // Offscreen tests should never intercept the user's desktop shortcuts.
+        if args.test_window {
+            return;
+        }
         // Global hotkeys. Registered on this (the UI) thread, which runs the Win32 message loop.
         let summon = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyT);
         let toggle = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
         let mode = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Escape);
         let quit = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyQ);
         let overview = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyO);
+        let names = [(summon, "Ctrl+Alt+T"), (toggle, "Ctrl+Alt+Space"), (mode, "Ctrl+Alt+Esc"), (quit, "Ctrl+Alt+Q"), (overview, "Ctrl+Alt+O")];
+        let mut taken: Vec<&str> = Vec::new();
         match GlobalHotKeyManager::new() {
             Ok(manager) => {
-                for hk in [summon, toggle, mode, quit, overview] {
+                for (hk, name) in names {
                     if let Err(e) = manager.register(hk) {
                         eprintln!("hotkey {hk:?} not registered: {e}");
+                        taken.push(name);
                     } else if std::env::var_os("HG_DEBUG").is_some() {
                         eprintln!("hotkey registered: {:?} id={}", hk.key, hk.id());
                     }
@@ -273,12 +316,11 @@ fn main() {
                 let overview_id = overview.id();
                 cx.spawn(async move |cx| loop {
                     cx.background_executor().timer(Duration::from_millis(20)).await;
-                    let _ = handle.update(cx, |shell, window, cx| shell.poll(window, cx));
                     while let Ok(ev) = rx.try_recv() {
                         if ev.state != HotKeyState::Pressed {
                             continue;
                         }
-                        let _ = handle.update(cx, |shell, window, cx| {
+                        let _ = handle.update(cx, |root, window, cx| root.shell.clone().update(cx, |shell, cx| {
                             if ev.id == summon_id {
                                 shell.summon(window, cx);
                             } else if ev.id == quit_id {
@@ -288,12 +330,20 @@ fn main() {
                             } else if ev.id == toggle_id || ev.id == mode_id {
                                 shell.toggle_visible(window, cx);
                             }
-                        });
+                        }));
                     }
                 })
                 .detach();
             }
-            Err(e) => eprintln!("global hotkeys unavailable: {e}"),
+            Err(e) => {
+                eprintln!("global hotkeys unavailable: {e}");
+                taken = names.iter().map(|n| n.1).collect();
+            }
+        }
+        // Another app holding one of the keys used to fail without a word.
+        if !taken.is_empty() {
+            let msg = format!("{} taken by another app. The menus still do the same.", taken.join(", "));
+            let _ = handle.update(cx, |root, _, cx| root.shell.clone().update(cx, |s, cx| s.show_toast_for(msg, 9000, cx)));
         }
     });
 }

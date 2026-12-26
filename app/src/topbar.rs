@@ -1,6 +1,7 @@
 //! The top menu bar, its menus, and the Settings / Shortcuts / About panels.
 
-use crate::shell::{ACCENT, DIM, INK, SURFACE_2, Shell};
+use crate::agents::State;
+use crate::shell::{ACCENT, DIM, INK, Shell};
 use crate::widgets::Widget;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -51,6 +52,7 @@ pub enum Cmd {
     SaveLayout,
     Layouts,
     Overview,
+    Palette,
 }
 
 type Item = Option<(&'static str, &'static str, Cmd)>;
@@ -90,6 +92,7 @@ fn items(m: Menu, autohide: bool, day: bool) -> Vec<Item> {
             Some(("Monitor", "Alt+P", Widget(crate::widgets::Widget::Monitor))),
         ],
         Menu::View => vec![
+            Some(("Command bar", "Alt+K", Palette)),
             Some(("Overview of all windows", "Ctrl+Alt+O", Overview)),
             None,
             Some((if autohide { "Keep the dock visible" } else { "Hide the dock until needed" }, "Alt+D", DockAutohide)),
@@ -99,9 +102,12 @@ fn items(m: Menu, autohide: bool, day: bool) -> Vec<Item> {
     }
 }
 
-const SHORTCUTS: [(&str, &str); 29] = [
+const SHORTCUTS: [(&str, &str); 32] = [
+    ("Alt+K", "Command bar: find a tile, agent, app or command"),
+    ("Alt+1-9", "Go to a space"),
+    ("Alt+Shift+1-9", "Move the tile to a space"),
     ("Ctrl+Alt+T", "New terminal, from anywhere in Windows"),
-    ("Ctrl+Alt+O", "Overview of every window and agent, from anywhere (Alt+O in the shell)"),
+    ("Ctrl+Alt+O", "3D overview of every window and agent, from anywhere (Alt+O in the shell)"),
     ("Ctrl+Alt+Esc", "Switch between the shell and the Windows desktop"),
     ("Ctrl+Alt+Q", "Quit, handing every window and the taskbar back (terminals keep running)"),
     ("Alt+Enter", "New terminal beside the focused tile"),
@@ -132,7 +138,9 @@ const SHORTCUTS: [(&str, &str); 29] = [
 ];
 
 fn icon_image() -> Arc<Image> {
-    Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec()))
+    static ICON: std::sync::LazyLock<Arc<Image>> =
+        std::sync::LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec())));
+    ICON.clone()
 }
 
 fn switch(on: bool) -> Div {
@@ -150,12 +158,12 @@ fn switch(on: bool) -> Div {
 
 impl Shell {
     pub(crate) fn overlay_open(&self) -> bool {
-        self.menu.is_some() || self.panel.is_some() || self.launcher.open || self.shape_menu.is_some() || self.dock_menu.is_some()
+        self.menu.is_some() || self.panel.is_some() || self.launcher.open || self.shape_menu.is_some() || self.dock_menu.is_some() || self.palette.is_some()
     }
 
     /// The apps panel alone doesn't need the shell above app windows: it pushes them aside.
     pub(crate) fn only_launcher(&self) -> bool {
-        self.launcher.open && self.menu.is_none() && self.panel.is_none() && self.shape_menu.is_none() && self.dock_menu.is_none()
+        self.launcher.open && self.menu.is_none() && self.panel.is_none() && self.shape_menu.is_none() && self.dock_menu.is_none() && self.palette.is_none()
     }
 
     /// Typing into the weather location field. Returns true when handled.
@@ -265,6 +273,7 @@ impl Shell {
             Cmd::SaveLayout => self.save_layout(cx),
             Cmd::Layouts => self.panel = Some(Panel::Layouts),
             Cmd::Overview => self.toggle_overview(window, cx),
+            Cmd::Palette => self.toggle_palette(window, cx),
             Cmd::DayWidget => {
                 self.config.day_widget = !self.config.day_widget;
                 self.config.save();
@@ -336,6 +345,7 @@ impl Shell {
             }
             left = left.child(label);
         }
+        left = left.child(div().pl(px(8.0)).child(self.spaces_el(cx)));
 
         // Right side: agents working, live readout, clock
         let working = self.agents.lock().1.iter().filter(|a| a.state == crate::agents::State::Working).count();
@@ -405,8 +415,66 @@ impl Shell {
             .items_center()
             .justify_between()
             .child(left)
+            .child(self.capsule_el(cx))
             .child(right)
             .into_any_element()
+    }
+
+    /// The middle of the bar: who is waiting for you, or the way into the command bar.
+    fn capsule_el(&self, cx: &mut Context<Self>) -> AnyElement {
+        let amber: Hsla = rgb(crate::widgets::AMBER).into();
+        // The agent that has been waiting the shortest is the one you just heard about.
+        let list = self.visible_agents();
+        let mut waiting: Vec<_> = list.into_iter().filter(|a| a.state == State::YourTurn && a.age_secs < 30 * 60).collect();
+        waiting.sort_by_key(|a| a.age_secs);
+        let more = waiting.len().saturating_sub(1);
+        let find = div()
+            .id("palette-open")
+            .h(px(22.0))
+            .px(px(12.0))
+            .rounded(px(11.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .bg(rgba(0xffffff0c))
+            .border_1()
+            .border_color(rgba(0xffffff12))
+            .hover(|s| s.bg(rgba(0xffffff1a)))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .text_color(rgb(DIM))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)))
+            .child("Find anything")
+            .child(div().text_size(px(11.0)).child("Alt+K"));
+        let row = div().flex().items_center().gap(px(8.0));
+        let Some(a) = waiting.into_iter().next() else { return row.child(find).into_any_element() };
+        let name = crate::widgets::short_name(&crate::widgets::agent_name(&a), 34);
+        row.child(
+            div()
+                .id("capsule")
+                .h(px(22.0))
+                .px(px(12.0))
+                .rounded(px(11.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .bg(amber.opacity(0.14))
+                .border_1()
+                .border_color(amber.opacity(0.45))
+                .hover(|s| s.bg(amber.opacity(0.24)))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.cancel_overview();
+                    this.agent_click(&a, window, cx);
+                }))
+                .child(div().size(px(7.0)).rounded(px(4.0)).bg(amber))
+                .child(div().text_size(px(12.0)).text_color(rgb(INK)).whitespace_nowrap().child(name))
+                .child(div().text_size(px(12.0)).text_color(amber).whitespace_nowrap().child(if more == 0 { "is waiting for you".to_string() } else { format!("and {more} more waiting") })),
+        )
+        .child(find)
+        .into_any_element()
     }
 
     fn dropdown(&self, m: Menu, cx: &mut Context<Self>) -> AnyElement {
@@ -418,9 +486,9 @@ impl Shell {
             .w(px(320.0))
             .p(px(6.0))
             .rounded(px(12.0))
-            .bg(rgb(SURFACE_2))
+            .child(crate::glass::pane(11.0, crate::glass::Pane::Menu))
             .border_1()
-            .border_color(rgba(0xffffff14))
+            .border_color(rgba(0xffffff1c))
             .shadow(vec![BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.55),
                 offset: point(px(0.0), px(14.0)),
@@ -466,19 +534,23 @@ impl Shell {
             Panel::About => "",
             Panel::Layouts => "Layouts",
         };
+        let (vw, vh) = self.ov.vp;
+        let wide = vw >= 1160.0;
         let body: AnyElement = match p {
             Panel::Settings => self.settings_body(cx),
             Panel::Layouts => self.layouts_body(cx),
             Panel::Shortcuts => {
-                let mut g = div().flex().flex_col().gap(px(9.0));
-                for (k, d) in SHORTCUTS {
-                    g = g.child(
+                // Two columns where they fit, so the whole list shows at once.
+                let columns = if wide { 2 } else { 1 };
+                let mut g = div().flex().gap(px(28.0));
+                for part in SHORTCUTS.chunks(SHORTCUTS.len().div_ceil(columns)) {
+                    let rows = part.iter().map(|&(k, d)| {
                         div()
                             .flex()
                             .items_center()
                             .gap(px(16.0))
                             .child(
-                                div().w(px(190.0)).flex().child(
+                                div().w(px(190.0)).flex_none().flex().child(
                                     div()
                                         .px(px(8.0))
                                         .py(px(2.0))
@@ -489,8 +561,9 @@ impl Shell {
                                         .child(k),
                                 ),
                             )
-                            .child(div().text_size(px(13.0)).text_color(rgb(DIM)).child(d)),
-                    );
+                            .child(div().flex_1().min_w_0().text_size(px(13.0)).text_color(rgb(DIM)).child(d))
+                    });
+                    g = g.child(div().flex_1().min_w_0().flex().flex_col().gap(px(9.0)).children(rows));
                 }
                 g.into_any_element()
             }
@@ -524,13 +597,18 @@ impl Shell {
             .child(
                 div()
                     .id("panel")
-                    .w(px(if p == Panel::Shortcuts { 640.0 } else { 540.0 }))
-                    .max_h(px(760.0))
+                    .w(px(match p {
+                        Panel::Shortcuts if wide => 1080.0,
+                        Panel::Shortcuts => 640.0,
+                        _ => 540.0,
+                    }))
+                    .max_w(px(vw - 32.0))
+                    .max_h(px((vh - 48.0).max(200.0)))
                     .p(px(24.0))
                     .rounded(px(18.0))
-                    .bg(rgb(SURFACE_2))
+                    .child(crate::glass::pane(17.0, crate::glass::Pane::Menu))
                     .border_1()
-                    .border_color(rgba(0xffffff14))
+                    .border_color(rgba(0xffffff1c))
                     .shadow(vec![BoxShadow {
                         color: hsla(0.0, 0.0, 0.0, 0.6),
                         offset: point(px(0.0), px(20.0)),
@@ -561,7 +639,8 @@ impl Shell {
                                     .child("\u{2715}"),
                             ),
                     )
-                    .child(body),
+                    // Taller than the window: it scrolls, with the title staying put.
+                    .child(div().id(("panel-body", p as usize)).flex_1().min_h_0().overflow_y_scroll().child(body)),
             )
             .into_any_element()
     }
@@ -604,7 +683,7 @@ impl Shell {
                 .into_any_element()
         };
         let seg = |cur: &str| {
-            let mut d = div().flex().p(px(3.0)).rounded(px(9.0)).bg(rgb(0x1f2229)).gap(px(2.0));
+            let mut d = div().flex().p(px(3.0)).rounded(px(9.0)).bg(rgba(0xffffff0c)).gap(px(2.0));
             for (i, (key, name)) in [("wsl", "WSL"), ("pwsh", "PowerShell"), ("cmd", "cmd")].into_iter().enumerate() {
                 let on = cur == key;
                 d = d.child(
@@ -653,9 +732,42 @@ impl Shell {
                 .child(btn("font-up", "+", 1.0))
                 .into_any_element()
         };
+        // One segmented control, for any set of named choices.
+        let pick = |id: &'static str, cur: &str, choices: &[(&'static str, &'static str)], f: fn(&mut Shell, &'static str, &mut Window, &mut Context<Shell>)| {
+            let mut d = div().flex().p(px(3.0)).rounded(px(9.0)).bg(rgba(0xffffff0c)).gap(px(2.0));
+            for (i, (key, name)) in choices.iter().copied().enumerate() {
+                let on = cur == key;
+                d = d.child(
+                    div()
+                        .id((id, i))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .text_size(px(12.0))
+                        .text_color(if on { rgb(INK) } else { rgb(DIM) })
+                        .when(on, |d| d.bg(rgba(0xffffff1c)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| f(this, key, window, cx)))
+                        .child(name),
+                );
+            }
+            d.into_any_element()
+        };
+        let backdrop = pick("backdrop", &c.backdrop, &crate::glass::BACKDROPS, |s, k, window, cx| s.set_backdrop(k, window, cx));
+        let glass = pick("glass", &c.glass, &crate::glass::LEVELS, |s, k, _, cx| s.set_glass(k, cx));
         div()
             .flex()
             .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .py(px(6.0))
+                    .child(div().text_size(px(13.5)).text_color(rgb(INK)).child("Backdrop"))
+                    .child(div().flex().child(backdrop)),
+            )
+            .child(row("s-glass", "Glass", "How much of the backdrop comes through", glass))
             .child(row("s-autotile", "Tile new windows", "Apps that open on this monitor drop into the layout", toggle("t-autotile", c.auto_tile, |s, _| s.config.auto_tile = !s.config.auto_tile)))
             .child(row("s-taskbar", "Hide the Windows taskbar", "On this monitor, while the shell is active", toggle("t-taskbar", c.hide_taskbar, |s, _| {
                 s.config.hide_taskbar = !s.config.hide_taskbar;

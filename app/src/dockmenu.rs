@@ -1,7 +1,7 @@
 //! Right-click menus for dock items: keep in dock, remove, open, close.
 
 use crate::layout::TileId;
-use crate::shell::{DIM, INK, SURFACE_2, Shell};
+use crate::shell::{DIM, INK, Shell};
 use crate::widgets::Widget;
 use crate::winmgr::{self, Hwnd};
 use gpui::*;
@@ -142,10 +142,7 @@ impl Shell {
             Act::Launch(p, n) => self.launch_path(p, n, cx),
             Act::Pin(p, n) | Act::Unpin(p, n) => self.toggle_pin(&p, &n, cx),
             Act::Show(h) => match self.managed_tile(h) {
-                Some(id) => {
-                    self.zoom = None;
-                    self.set_focus(id, window, cx);
-                }
+                Some(id) => self.reveal(id, window, cx),
                 None => self.adopt(h, None, cx),
             },
             Act::CloseWin(h) => match self.managed_tile(h) {
@@ -196,9 +193,9 @@ impl Shell {
             .w(px(w))
             .p(px(5.0))
             .rounded(px(12.0))
-            .bg(rgb(SURFACE_2))
+            .child(crate::glass::pane(11.0, crate::glass::Pane::Menu))
             .border_1()
-            .border_color(rgba(0xffffff14))
+            .border_color(rgba(0xffffff1c))
             .shadow(vec![BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.55),
                 offset: point(px(0.0), px(12.0)),

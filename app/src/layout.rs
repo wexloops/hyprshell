@@ -366,9 +366,14 @@ fn lay(
     if fluid.is_empty() {
         k = if sum_r > 0.0 { span / sum_r } else { 1.0 };
         fluid_span = 0.0;
+    } else if sum_r <= 0.0 {
+        // Only stretchy children: they share everything, however crowded.
+        fluid_span = span;
     } else if fluid_span < min * fluid.len() as f32 {
+        // Fixed shapes left too little: they shrink to give the stretchy ones their minimum
+        // (at most half the space).
         fluid_span = (span * 0.5).min(min * fluid.len() as f32);
-        k = if sum_r > 0.0 { (span - fluid_span) / sum_r } else { 1.0 };
+        k = (span - fluid_span) / sum_r;
     }
 
     let spans: Vec<f32> = children

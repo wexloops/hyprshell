@@ -39,10 +39,19 @@ pub fn command_for(choice: &str) -> Vec<String> {
     }
     match choice {
         "pwsh" => {
-            let has_pwsh = std::env::var("PATH")
-                .map(|p| std::env::split_paths(&p).any(|d| d.join("pwsh.exe").exists()))
-                .unwrap_or(false);
-            vec![if has_pwsh { "pwsh.exe" } else { "powershell.exe" }.into(), "-NoLogo".into()]
+            // The detached host can have a different PATH from the desktop client.
+            let exe = std::env::var_os("PATH")
+                .and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .filter(|dir| dir.is_absolute())
+                        .map(|dir| dir.join("pwsh.exe"))
+                        .find(|path| path.is_file())
+                })
+                .or_else(|| std::env::var_os("SystemRoot").map(|root| {
+                    std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+                }))
+                .unwrap_or_else(|| "powershell.exe".into());
+            vec![exe.to_string_lossy().into_owned(), "-NoLogo".into()]
         }
         "cmd" => vec!["cmd.exe".into()],
         _ => default_command(),

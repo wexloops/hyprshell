@@ -21,7 +21,7 @@ impl Series {
     fn new(label: &'static str, unit: &'static str, max: f32) -> Self {
         Series { label, unit, max, now: 0.0, hist: VecDeque::with_capacity(HISTORY) }
     }
-    fn push(&mut self, v: f32) {
+    pub fn push(&mut self, v: f32) {
         self.now = v;
         if self.hist.len() == HISTORY {
             self.hist.pop_front();
@@ -50,6 +50,8 @@ pub struct Stats {
     pub disk_read: Series,
     pub disk_write: Series,
     pub drives: Vec<DriveSpace>,
+    /// Set by the shell while the Monitor (tile or rail) is on screen: the process table is live.
+    pub watching: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -115,7 +117,7 @@ pub fn start() -> Shared {
 }
 
 fn run(out: Shared) {
-    use sysinfo::{Networks, ProcessesToUpdate, System};
+    use sysinfo::{Networks, ProcessRefreshKind, ProcessesToUpdate, System};
     let mut sys = System::new();
     let mut nets = Networks::new_with_refreshed_list();
     let nvml = nvml_wrapper::Nvml::init().ok();
@@ -123,7 +125,7 @@ fn run(out: Shared) {
     if let Some(n) = &nvml {
         if let Ok(d) = n.device_by_index(0) {
             let mut s = out.lock();
-            s.gpu_name = d.name().unwrap_or_default();
+            s.gpu_name = if crate::showcase::on() { "Studio GPU".into() } else { d.name().unwrap_or_default() };
             s.has_gpu = true;
             if let Ok(m) = d.memory_info() {
                 s.vram.max = m.total as f32 / GIB;
@@ -131,6 +133,7 @@ fn run(out: Shared) {
         }
     }
     let mut last_drives: Option<std::time::Instant> = None;
+    let mut pass = 0u64;
     loop {
         if last_drives.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
             last_drives = Some(std::time::Instant::now());
@@ -139,7 +142,14 @@ fn run(out: Shared) {
         }
         sys.refresh_cpu_usage();
         sys.refresh_memory();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
+        // Walking every process is the costly part (thousands of handles on a busy machine):
+        // every second while the Monitor is showing, every tenth otherwise.
+        pass += 1;
+        let watching = out.lock().watching;
+        let full = watching || pass % 10 == 1;
+        if full {
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cpu().with_memory().with_disk_usage());
+        }
         let cpu = sys.global_cpu_usage();
         let ram_used = sys.used_memory() as f32 / GIB;
         let ram_total = sys.total_memory() as f32 / GIB;
@@ -153,7 +163,8 @@ fn run(out: Shared) {
 
         // VRAM per process, when the driver reports it.
         let mut vram_by_pid: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-        if let Some(d) = nvml.as_ref().and_then(|n| n.device_by_index(0).ok()) {
+        // Only worth asking for when the table is being made again.
+        if let Some(d) = nvml.as_ref().filter(|_| full).and_then(|n| n.device_by_index(0).ok()) {
             for list in [d.running_graphics_processes(), d.running_compute_processes()] {
                 for pi in list.unwrap_or_default() {
                     if let nvml_wrapper::enums::device::UsedGpuMemory::Used(b) = pi.used_gpu_memory {
@@ -166,7 +177,7 @@ fn run(out: Shared) {
         // Group processes by name so many Chrome helpers read as one line.
         let mut by_name: std::collections::HashMap<String, ProcRow> = std::collections::HashMap::new();
         let (mut disk_r, mut disk_w) = (0u64, 0u64);
-        for (pid, p) in sys.processes() {
+        for (pid, p) in sys.processes().iter().filter(|_| full) {
             let name = p.name().to_string_lossy().trim_end_matches(".exe").to_string();
             let du = p.disk_usage();
             disk_r += du.read_bytes;
@@ -205,17 +216,24 @@ fn run(out: Shared) {
                 s.vram.push(m);
                 s.gpu_temp = t;
             }
-            s.procs = procs;
-            s.table = if crate::showcase::on() { crate::showcase::procs(1.0) } else { table };
+            if full {
+                s.procs = procs;
+                s.table = if crate::showcase::on() { crate::showcase::procs(1.0) } else { table };
+            }
             s.cores = core_use;
             let mb = |b: u64| b as f32 / 1_048_576.0;
             s.net_down.push(mb(rx));
             s.net_up.push(mb(tx));
-            s.disk_read.push(mb(disk_r));
-            s.disk_write.push(mb(disk_w));
+            if full {
+                s.disk_read.push(mb(disk_r));
+                s.disk_write.push(mb(disk_w));
+            }
             let st = &mut *s;
             for ser in [&mut st.net_down, &mut st.net_up, &mut st.disk_read, &mut st.disk_write] {
                 ser.max = ser.hist.iter().copied().fold(1.0, f32::max);
+            }
+            if crate::showcase::on() {
+                crate::showcase::numbers(&mut s, pass);
             }
             s.version += 1;
         }

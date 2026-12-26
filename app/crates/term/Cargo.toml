@@ -13,3 +13,7 @@ ropey = "1"
 parking_lot = "0.12"
 flume = "0.12"
 arboard = "3"
+
+[lib]
+# The vendored docs still name the upstream crate in their examples.
+doctest = false

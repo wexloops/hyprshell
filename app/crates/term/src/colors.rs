@@ -281,6 +281,21 @@ impl ColorPalette {
         ColorPaletteBuilder::new()
     }
 
+    /// The color at a query index: 0-255 palette, 256 foreground, 257 background, 258 cursor.
+    pub fn color_at(&self, index: usize) -> Option<Rgb> {
+        let hsla = match index {
+            0..=15 => self.ansi_colors[index],
+            16..=255 => self.extended_colors[index],
+            256 => self.foreground,
+            257 => self.background,
+            258 => self.cursor,
+            _ => return None,
+        };
+        let c = hsla.to_rgb();
+        let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Some(Rgb { r: b(c.r), g: b(c.g), b: b(c.b) })
+    }
+
     /// Resolves a terminal color to a GPUI Hsla color.
     ///
     /// This method handles all terminal color types:

@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, SystemTime};
 pub const PROTOCOL: u64 = 1;
 /// Output kept per session for reattaching.
 const RING: usize = 4 << 20;
+/// Keep compatibility with existing hosts, which disconnect on oversized frames.
+const MAX_INPUT_FRAME: usize = 16 << 20;
 /// With no sessions and no clients for this long, the host quits.
 const IDLE_EXIT: Duration = Duration::from_secs(20);
 
@@ -51,6 +53,7 @@ struct Session {
     master: Mutex<Option<Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     ring: Mutex<VecDeque<u8>>,
+    modes: Mutex<Modes>,
     clients: Mutex<Vec<TcpStream>>,
     killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
 }
@@ -125,7 +128,7 @@ fn run_server(test: bool) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(&path, json!({ "port": port, "token": tok, "pid": std::process::id(), "protocol": PROTOCOL }).to_string())?;
+    crate::sys::write_private(&path, &json!({ "port": port, "token": tok, "pid": std::process::id(), "protocol": PROTOCOL }).to_string())?;
     log(&format!("host up on {port} (pid {}, test {test})", std::process::id()));
 
     let host = Arc::new(Host { next: AtomicU64::new(1), ..Default::default() });
@@ -260,6 +263,7 @@ fn new_session(host: &Arc<Host>, argv: Vec<String>, cols: u16, rows: u16, spare:
         ring: Mutex::new(VecDeque::with_capacity(64 << 10)),
         clients: Mutex::new(Vec::new()),
         killer: Mutex::new(killer),
+        modes: Mutex::new(Modes::default()),
     });
     host.sessions.lock().insert(id, s.clone());
 
@@ -280,7 +284,11 @@ fn new_session(host: &Arc<Host>, argv: Vec<String>, cols: u16, rows: u16, spare:
                 if clients.is_empty() && contains(chunk, b"\x1b[6n") {
                     let _ = s.writer.lock().write_all(b"\x1b[1;1R");
                 }
-                push_ring(&mut s.ring.lock(), chunk);
+                {
+                    let mut modes = s.modes.lock();
+                    modes.feed(chunk);
+                    modes.trimmed |= push_ring(&mut s.ring.lock(), chunk);
+                }
                 clients.retain_mut(|c| c.write_all(chunk).is_ok());
             }
             // Session over: end every client stream so their tiles close.
@@ -310,9 +318,10 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 /// Append and keep the newest RING bytes, trimming at a line start so a replay never begins in
 /// the middle of an escape sequence (as far as that's possible to know).
-fn push_ring(ring: &mut VecDeque<u8>, chunk: &[u8]) {
+fn push_ring(ring: &mut VecDeque<u8>, chunk: &[u8]) -> bool {
     ring.extend(chunk);
-    if ring.len() > RING {
+    let over = ring.len() > RING;
+    if over {
         let mut cut = ring.len() - RING;
         // Look a little further for a newline to cut after.
         let limit = (cut + 4096).min(ring.len());
@@ -321,6 +330,82 @@ fn push_ring(ring: &mut VecDeque<u8>, chunk: &[u8]) {
         }
         ring.drain(..cut);
     }
+    over
+}
+
+/// Terminal modes a program switched on (alternate screen, bracketed paste, mouse reporting,
+/// application cursor keys, hidden cursor). Once the saved output has lost its beginning, the
+/// sequences that set them are gone too; a replay then starts by restoring them, so a paste into
+/// a reattached editor is still one paste and a full-screen program still draws on its own screen.
+#[derive(Default)]
+struct Modes {
+    on: std::collections::BTreeSet<u16>,
+    cursor_hidden: bool,
+    /// The saved output no longer starts at the session's first byte.
+    trimmed: bool,
+    /// Parser position inside `ESC [ ? params h|l`, kept across chunks.
+    state: u8,
+    params: Vec<u8>,
+}
+
+impl Modes {
+    const TRACKED: [u16; 11] = [1, 47, 1000, 1002, 1003, 1004, 1005, 1006, 1047, 1049, 2004];
+
+    fn feed(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            self.state = match (self.state, b) {
+                (_, 0x1b) => 1,
+                (1, b'[') => 2,
+                // Full reset.
+                (1, b'c') => {
+                    self.on.clear();
+                    self.cursor_hidden = false;
+                    0
+                }
+                (2, b'?') => {
+                    self.params.clear();
+                    3
+                }
+                (3, b'0'..=b'9' | b';') if self.params.len() < 48 => {
+                    self.params.push(b);
+                    3
+                }
+                (3, b'h' | b'l') => {
+                    let set = b == b'h';
+                    for m in self.params.split(|c| *c == b';').filter_map(|p| std::str::from_utf8(p).ok()?.parse::<u16>().ok()) {
+                        if m == 25 {
+                            self.cursor_hidden = !set;
+                        } else if Self::TRACKED.contains(&m) {
+                            if set {
+                                self.on.insert(m);
+                            } else {
+                                self.on.remove(&m);
+                            }
+                        }
+                    }
+                    0
+                }
+                _ => 0,
+            };
+        }
+    }
+
+    /// What to send before a replay that lost its beginning.
+    fn prefix(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.trimmed {
+            return out;
+        }
+        // Screen switches first, so everything after lands on the right screen.
+        let screens = [1049u16, 1047, 47];
+        for m in screens.iter().filter(|m| self.on.contains(m)).chain(self.on.iter().filter(|m| !screens.contains(m))) {
+            out.extend_from_slice(format!("\x1b[?{m}h").as_bytes());
+        }
+        if self.cursor_hidden {
+            out.extend_from_slice(b"\x1b[?25l");
+        }
+        out
+    }
 }
 
 fn attach(s: Arc<Session>, mut rd: BufReader<TcpStream>, mut out: TcpStream) -> Result<()> {
@@ -328,9 +413,12 @@ fn attach(s: Arc<Session>, mut rd: BufReader<TcpStream>, mut out: TcpStream) -> 
     // sent twice between the two.
     {
         let mut clients = s.clients.lock();
+        let prefix = s.modes.lock().prefix();
         let ring = s.ring.lock();
         let (a, b) = ring.as_slices();
-        writeln!(out, "{}", json!({ "ok": true, "replay": a.len() + b.len() }))?;
+        let (cols, rows) = *s.size.lock();
+        writeln!(out, "{}", json!({ "ok": true, "replay": prefix.len() + a.len() + b.len(), "cols": cols, "rows": rows }))?;
+        out.write_all(&prefix)?;
         out.write_all(a)?;
         out.write_all(b)?;
         drop(ring);
@@ -350,7 +438,7 @@ fn attach(s: Arc<Session>, mut rd: BufReader<TcpStream>, mut out: TcpStream) -> 
                 let mut len = [0u8; 4];
                 rd.read_exact(&mut len)?;
                 let len = u32::from_le_bytes(len) as usize;
-                if len > 16 << 20 {
+                if len > MAX_INPUT_FRAME {
                     break;
                 }
                 let mut data = vec![0u8; len];
@@ -516,7 +604,12 @@ impl Client {
         s.read_exact(&mut replay)?;
         s.set_read_timeout(None)?;
         let w = Arc::new(Mutex::new(s.try_clone()?));
-        Ok(Attached { replay, reader: s, input: Input(w.clone()), resizer: Resizer(w) })
+        // The size the session's output was laid out for (absent from an older host).
+        let size = match (v["cols"].as_u64(), v["rows"].as_u64()) {
+            (Some(c), Some(r)) if c >= 2 && r >= 2 => Some((c as usize, r as usize)),
+            _ => None,
+        };
+        Ok(Attached { replay, size, reader: s, input: Input(w.clone()), resizer: Resizer(w) })
     }
 }
 
@@ -529,6 +622,7 @@ pub struct SessionInfo {
 
 pub struct Attached {
     pub replay: Vec<u8>,
+    pub size: Option<(usize, usize)>,
     pub reader: TcpStream,
     pub input: Input,
     pub resizer: Resizer,
@@ -537,14 +631,22 @@ pub struct Attached {
 /// Terminal input, framed for the host.
 pub struct Input(Arc<Mutex<TcpStream>>);
 
+fn write_input(out: &mut impl Write, buf: &[u8]) -> std::io::Result<usize> {
+    // Bound both the host's read allocation and the temporary buffer for large pastes.
+    let mut frame = Vec::with_capacity(buf.len().min(64 * 1024) + 5);
+    for chunk in buf.chunks(64 * 1024) {
+        frame.clear();
+        frame.push(b'i');
+        frame.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        frame.extend_from_slice(chunk);
+        out.write_all(&frame)?;
+    }
+    Ok(buf.len())
+}
+
 impl Write for Input {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut frame = Vec::with_capacity(buf.len() + 5);
-        frame.push(b'i');
-        frame.extend_from_slice(&(buf.len() as u32).to_le_bytes());
-        frame.extend_from_slice(buf);
-        self.0.lock().write_all(&frame)?;
-        Ok(buf.len())
+        write_input(&mut *self.0.lock(), buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -633,8 +735,29 @@ fn host_copy(exe: &std::path::Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RING, push_ring};
+    use super::{MAX_INPUT_FRAME, Modes, RING, push_ring, write_input};
     use std::collections::VecDeque;
+
+    #[test]
+    fn paste_larger_than_host_limit_preserves_bytes_and_following_input() {
+        let mut input = vec![b'x'; MAX_INPUT_FRAME + 1];
+        input[65535..65538].copy_from_slice("雪".as_bytes());
+        let mut wire = Vec::new();
+        assert_eq!(write_input(&mut wire, &input).unwrap(), input.len());
+        write_input(&mut wire, b"\r").unwrap();
+        input.push(b'\r');
+        let mut rest = wire.as_slice();
+        let mut offset = 0;
+        while !rest.is_empty() {
+            assert_eq!(rest[0], b'i');
+            let n = u32::from_le_bytes(rest[1..5].try_into().unwrap()) as usize;
+            assert!((1..=MAX_INPUT_FRAME).contains(&n));
+            assert_eq!(&rest[5..5 + n], &input[offset..offset + n]);
+            rest = &rest[5 + n..];
+            offset += n;
+        }
+        assert_eq!(offset, input.len());
+    }
 
     #[test]
     fn ring_keeps_newest_and_cuts_at_lines() {
@@ -646,5 +769,25 @@ mod tests {
         assert!(r.len() <= RING);
         assert_eq!(r[0], b'0');
         assert_eq!(*r.back().unwrap(), b'\n');
+    }
+
+    #[test]
+    fn modes_survive_a_trimmed_ring() {
+        let mut m = Modes::default();
+        // Split across chunks, several modes in one sequence, one switched back off.
+        m.feed(b"hello\x1b[?10");
+        m.feed(b"49h\x1b[?2004;1h\x1b[?25l text \x1b[?1l\x1b[?1000h\x1b[?1006h\x1b[31m");
+        assert!(m.prefix().is_empty(), "nothing to restore while the output is complete");
+        m.trimmed = true;
+        let p = String::from_utf8(m.prefix()).unwrap();
+        assert!(p.starts_with("\x1b[?1049h"), "{p:?}");
+        assert!(p.contains("\x1b[?2004h") && p.contains("\x1b[?1000h") && p.contains("\x1b[?1006h"));
+        assert!(!p.contains("[?1h"));
+        assert!(p.ends_with("\x1b[?25l"));
+        // Leaving the alternate screen and a full reset clear what they should.
+        m.feed(b"\x1b[?1049l\x1b[?25h");
+        assert!(!String::from_utf8(m.prefix()).unwrap().contains("1049"));
+        m.feed(b"\x1bc");
+        assert!(m.prefix().is_empty());
     }
 }

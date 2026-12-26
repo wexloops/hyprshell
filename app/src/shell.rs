@@ -19,7 +19,6 @@ const RADIUS: f32 = 14.0;
 pub(crate) const BAR_H: f32 = 34.0;
 const EDGE_ZONE: f32 = 40.0;
 
-const VOID: u32 = 0x000000;
 pub(crate) const TILE_BG: u32 = 0x0f1115;
 pub(crate) const INK: u32 = 0xebe8e2;
 pub(crate) const DIM: u32 = 0x8c909a;
@@ -131,6 +130,14 @@ pub struct Shell {
     pub(crate) scale: f32,
     pub(crate) win_rx: Option<mpsc::Receiver<WinEvent>>,
     pub(crate) ext_drag: Option<Hwnd>,
+    /// Rect of the window being dragged when the drag began (a changed size means a resize).
+    pub(crate) ext_start: (i32, i32, i32, i32),
+    /// The shell has risen under the dragged window.
+    pub(crate) ext_raised: bool,
+    /// Windows you sent back to Windows: auto-tiling leaves them alone.
+    pub(crate) floating: HashSet<Hwnd>,
+    /// Looks in a row that found a tiled window hidden by its own app.
+    pub(crate) hidden_looks: HashMap<Hwnd, u8>,
     pub(crate) ext_target: Option<Target>,
     pub(crate) pending_launch: Option<Instant>,
     /// Normal Windows desktop (shell hidden, taskbar back). Toggled with Ctrl+Alt+Esc.
@@ -152,6 +159,8 @@ pub struct Shell {
     pub(crate) icon_rx: mpsc::Receiver<(String, Option<winmgr::IconPixels>)>,
     pub(crate) stats: prof::Shared,
     pub(crate) stats_version: u64,
+    /// GPU and CPU percent as last drawn in the top bar.
+    pub(crate) readout: (i32, i32),
 
     // dock
     pub(crate) launcher: Launcher,
@@ -170,6 +179,8 @@ pub struct Shell {
     pub(crate) dock_menu: Option<crate::dockmenu::DockMenu>,
     pub(crate) dismissed: HashMap<String, u64>,
     pub(crate) refused: HashSet<Hwnd>,
+    /// Chromium windows already nudged at their current tile rect (see fit_windows).
+    pub(crate) nudged: HashSet<(Hwnd, [i32; 4])>,
     pub(crate) clipped: HashSet<Hwnd>,
     pub(crate) clip_told: HashSet<Hwnd>,
     pub(crate) pending_toast: Option<String>,
@@ -188,12 +199,26 @@ pub struct Shell {
     pub(crate) flashes: HashMap<TileId, Instant>,
     /// Steps the invaders in the Agents widget (12 per second, only while it's on screen).
     pub(crate) anim_tick: u64,
+    /// Hour and minute last drawn, so the clock turns over even when nothing else moves.
+    pub(crate) clock_minute: String,
     pub(crate) last_anim: Instant,
     pub(crate) pending_input: Vec<(Entity<TerminalView>, Vec<u8>)>,
     pub(crate) apps: Vec<AppEntry>,
     pub(crate) config: Config,
     /// The 3D overview of every window.
     pub(crate) ov: crate::overview::Overview,
+
+    /// The space on screen, and the others (this one's entry is empty while it's up).
+    pub(crate) space: usize,
+    pub(crate) stowed: Vec<crate::spaces::Stowed>,
+    /// After a switch, the focused app window gets the keyboard once it's back on screen.
+    pub(crate) wake_focus: bool,
+    pub(crate) palette: Option<crate::palette::Palette>,
+    /// Terminal tiles whose agent is waiting for you: they glow amber.
+    pub(crate) waiting: HashSet<TileId>,
+    /// What the backdrop on screen was made for: style, picture, size in pixels.
+    backdrop_for: (String, u32, u32),
+    pub(crate) sprite_layer: Option<WeakEntity<crate::sprites::Layer>>,
 }
 
 fn palette() -> ColorPalette {
@@ -230,6 +255,7 @@ pub(crate) fn term_config(font_size: f32) -> TerminalConfig {
         line_height_multiplier: 1.22,
         padding: Edges { top: px(BAR_H), right: px(14.0), bottom: px(12.0), left: px(16.0) },
         colors: palette(),
+        clear_background: true,
     }
 }
 
@@ -253,8 +279,8 @@ impl Shell {
         let root_focus = cx.focus_handle();
         window.focus(&root_focus);
         let (icon_tx, icon_rx) = crate::desktop::start_icon_worker();
-        let apps_list = apps::scan();
-        let mut config = Config::load();
+        let apps_list = crate::showcase::stock(apps::scan());
+        let mut config = if crate::showcase::on() { Config::default() } else { Config::load() };
         config.seed_pins(&apps_list);
         let mut s = Shell {
             tree: Tree::default(),
@@ -283,6 +309,10 @@ impl Shell {
             scale: window.scale_factor(),
             win_rx: Some(winmgr::install_hooks()),
             ext_drag: None,
+            ext_start: (0, 0, 0, 0),
+            ext_raised: false,
+            floating: HashSet::new(),
+            hidden_looks: HashMap::new(),
             ext_target: None,
             pending_launch: None,
             desktop_mode: false,
@@ -301,6 +331,7 @@ impl Shell {
             icon_rx,
             stats: prof::start(),
             stats_version: 0,
+            readout: (-1, -1),
             launcher: Launcher::default(),
             menu: None,
             minimized: Vec::new(),
@@ -315,6 +346,7 @@ impl Shell {
             dismissed: HashMap::new(),
             refused: HashSet::new(),
             clipped: HashSet::new(),
+            nudged: HashSet::new(),
             clip_told: HashSet::new(),
             pending_toast: None,
             pin_exes: HashMap::new(),
@@ -324,7 +356,7 @@ impl Shell {
             store_apps: {
                 let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
                 let fill = slot.clone();
-                std::thread::spawn(move || *fill.lock() = Some(apps::scan_store()));
+                std::thread::spawn(move || *fill.lock() = Some(crate::showcase::stock(apps::scan_store())));
                 slot
             },
             control_rx: crate::control::start(),
@@ -335,12 +367,21 @@ impl Shell {
             data_versions: (0, 0, 0, 0),
             flashes: HashMap::new(),
             anim_tick: 0,
+            clock_minute: String::new(),
             last_anim: Instant::now(),
             pending_input: Vec::new(),
             apps: apps_list,
             config,
             ov: Default::default(),
+            space: 0,
+            stowed: (0..crate::spaces::SPACES).map(|_| Default::default()).collect(),
+            wake_focus: false,
+            palette: None,
+            waiting: HashSet::new(),
+            backdrop_for: Default::default(),
+            sprite_layer: None,
         };
+        crate::glass::set_level(&s.config.glass);
         let pins = s.config.pins.clone();
         for p in pins {
             s.request_icon(IconReq::File(p));
@@ -636,7 +677,11 @@ impl Shell {
         }
         if let Some(Tile { kind: Kind::Window { hwnd, .. }, .. }) = self.tiles.get(&id) {
             if winmgr::is_window(*hwnd) {
+                // Ask, then wait for the answer: the tile goes when the window does. An app that
+                // asks about unsaved work and gets "Cancel" keeps its tile (it used to end up
+                // floating, or hidden with nothing tracking it).
                 winmgr::close(*hwnd);
+                return;
             }
         }
         self.remove_tile(id, cx);
@@ -646,6 +691,9 @@ impl Shell {
     pub(crate) fn release_tile(&mut self, id: TileId, cx: &mut Context<Self>) {
         if !matches!(self.tiles.get(&id).map(|t| &t.kind), Some(Kind::Window { .. })) {
             return;
+        }
+        if let Some(Tile { kind: Kind::Window { hwnd, .. }, .. }) = self.tiles.get(&id) {
+            self.floating.insert(*hwnd);
         }
         self.release_window(id);
         self.remove_tile(id, cx);
@@ -669,9 +717,12 @@ impl Shell {
         }
         self.minimized.retain(|x| *x != id);
         self.rail.retain(|x| *x != id);
+        self.unstow(id);
         if self.shape_menu == Some(id) {
             self.shape_menu = None;
         }
+        // A dock menu left open may point at this tile.
+        self.dock_menu = None;
         let old = self.layout.rect(id);
         self.tree.remove(id);
         self.tiles.remove(&id);
@@ -681,7 +732,9 @@ impl Shell {
         }
         self.relayout();
         if self.focus == Some(id) {
-            self.focus = old.and_then(|r| self.nearest(r, |_| true));
+            // A tile that had no place on screen (minimized, behind a filled one) has no
+            // neighbor to hand the keyboard to: take any tile rather than none.
+            self.focus = old.and_then(|r| self.nearest(r, |_| true)).or_else(|| self.layout.rects.first().map(|(id, _)| *id));
             self.focus_dirty = true;
         }
         cx.notify();
@@ -701,7 +754,16 @@ impl Shell {
             .map(|(id, _)| *id)
     }
 
+    pub(crate) fn cancel_drags(&mut self) {
+        self.drag = None;
+        self.div_drag = None;
+    }
+
     pub(crate) fn set_focus(&mut self, id: TileId, window: &mut Window, cx: &mut Context<Self>) {
+        // A tile on another space: go there first.
+        if let Some(n) = self.space_of(id) {
+            self.go_space(n, cx);
+        }
         self.focus = Some(id);
         if let Some(t) = self.tiles.get(&id) {
             match (&t.kind, t.focus_handle(cx)) {
@@ -850,6 +912,10 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        if self.palette_key(ev, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.launcher_key(ev, cx) {
             cx.stop_propagation();
             return;
@@ -990,6 +1056,7 @@ impl Shell {
                 cx.notify();
             }
             "s" => self.cycle_shape(cx),
+            "k" => self.toggle_palette(window, cx),
             "space" => {
                 if self.launcher.open {
                     self.close_launcher(cx);
@@ -1029,7 +1096,7 @@ impl Shell {
                 if let Some(n) = self.neighbor(key) {
                     if m.shift {
                         if let Some(f) = self.focus {
-                            self.tree.swap(f, n);
+                            self.swap_tiles(f, n);
                             self.relayout();
                             cx.notify();
                         }
@@ -1038,9 +1105,31 @@ impl Shell {
                     }
                 }
             }
+            _ if self.space_key(ev, cx) => {}
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// Trade the places of two tiles, wherever each lives (layout or side rail).
+    pub(crate) fn swap_tiles(&mut self, a: TileId, b: TileId) {
+        let slot = |rail: &[TileId], id: TileId| rail.iter().position(|x| *x == id);
+        match (slot(&self.rail, a), slot(&self.rail, b)) {
+            (None, None) => self.tree.swap(a, b),
+            (Some(i), Some(j)) => self.rail.swap(i, j),
+            // One in the rail, one in the layout: the layout leaf takes the rail tile's id and
+            // the rail slot takes the other. (Swapping in the tree alone lost the layout tile.)
+            (Some(i), None) => {
+                self.tree.swap(b, a);
+                self.rail[i] = b;
+            }
+            (None, Some(j)) => {
+                self.tree.swap(a, b);
+                self.rail[j] = a;
+            }
+        }
+        self.force_place(a);
+        self.force_place(b);
     }
 
     pub(crate) fn cycle_shape(&mut self, cx: &mut Context<Self>) {
@@ -1270,7 +1359,7 @@ impl Shell {
         use crate::widgets::Widget;
         self.config.pins = crate::showcase::pins(&self.apps);
         self.config.files_places.clear();
-        self.config.weather = Some(crate::apps::Place { name: "Los Angeles".into(), lat: 34.05, lon: -118.24 });
+        self.config.weather = Some(crate::apps::Place { name: "Lisbon".into(), lat: 38.72, lon: -9.14 });
         self.config.dock_autohide = false;
         self.hold_dock = true;
         // Both terminals made here: the startup terminal arrives later, once the host answers.
@@ -1342,6 +1431,72 @@ impl Shell {
         .detach();
     }
 
+    // ---------- backdrop ----------
+
+    pub(crate) fn set_backdrop(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if key != "picture" {
+            self.config.backdrop = key.into();
+            self.config.save();
+            cx.notify();
+            return;
+        }
+        // Always ask, so choosing it again picks a different one.
+        let ask = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use as backdrop".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = ask.await else { return };
+            let Some(p) = paths.into_iter().next() else { return };
+            this.update(cx, |s, cx| {
+                s.config.picture = Some(p.to_string_lossy().to_string());
+                s.config.backdrop = "picture".into();
+                s.config.save();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_glass(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.config.glass = key.into();
+        self.config.save();
+        crate::glass::set_level(key);
+        cx.notify();
+    }
+
+    /// Make the backdrop again when its style, picture or the window's size changed.
+    fn refresh_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        let k = window.scale_factor();
+        let (w, h) = ((f32::from(vp.width) * k) as u32, (f32::from(vp.height) * k) as u32);
+        let style = self.config.backdrop.clone();
+        let picture = self.config.picture.clone().filter(|_| style == "picture");
+        let want = (format!("{style}|{}", picture.as_deref().unwrap_or("")), w, h);
+        if want == self.backdrop_for || w < 16 || h < 16 {
+            return;
+        }
+        self.backdrop_for = want.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let st = style.clone();
+            let made = cx
+                .background_executor()
+                .spawn(async move { crate::glass::make(&st, picture.as_deref().map(std::path::Path::new), w, h) })
+                .await;
+            this.update_in(cx, |s, window, cx| {
+                // Something newer was asked for meanwhile.
+                if s.backdrop_for != want {
+                    return;
+                }
+                if made.is_none() && style == "picture" {
+                    s.show_toast_for("Couldn't open that picture. Pick another backdrop in Settings.", 4000, cx);
+                }
+                crate::glass::install(made, window);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     // ---------- render helpers ----------
 
     fn animate(&mut self) -> bool {
@@ -1378,11 +1533,16 @@ impl Shell {
         let t = &self.tiles[&id];
         let focused = self.focus == Some(id);
         let accent: Hsla = rgb(ACCENT).into();
+        let amber: Hsla = rgb(crate::widgets::AMBER).into();
+        let waiting = self.waiting.contains(&id);
+        let glass = if matches!(t.kind, Kind::Term(_)) { crate::glass::Pane::Terminal } else { crate::glass::Pane::Tile };
         let dragging = self.drag.as_ref().is_some_and(|d| d.on && d.id == id);
         let group: SharedString = format!("tile-{id}").into();
 
         let body = match &t.kind {
-            Kind::Term(tm) => tm.view().clone().into_any_element(),
+            // Cached: the terminal repaints when it has news (output, input, focus), not every
+            // time the shell around it redraws.
+            Kind::Term(tm) => AnyView::from(tm.view().clone()).cached(StyleRefinement::default().size_full()).into_any_element(),
             // The real window sits on top of this area; this shows only while it moves.
             Kind::Window { icon_key, .. } => div()
                 .size_full()
@@ -1454,9 +1614,9 @@ impl Shell {
             .w(px(r.w.round()))
             .h(px(r.h.round()))
             .rounded(px(RADIUS))
-            .bg(rgb(TILE_BG))
+            .child(crate::glass::pane(RADIUS - 1.0, glass))
             .border_1()
-            .border_color(if focused || flashing { accent } else { rgba(0xffffff10).into() })
+            .border_color(if focused || flashing { accent } else if waiting { amber.opacity(0.6) } else { rgba(0xffffff18).into() })
             .when(dragging, |d| d.opacity(0.35))
             .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 if this.focus != Some(id) {
@@ -1471,9 +1631,10 @@ impl Shell {
             .child(div().absolute().inset(px(6.0)).overflow_hidden().child(body))
             .child(bar)
             .when(self.tab_menu == Some(id), |d| d.child(self.tab_menu_el(id, (r.w - 300.0).max(8.0), BAR_H, cx)));
-        if focused || flashing {
+        if focused || flashing || waiting {
+            let glow = if flashing { accent.opacity(0.6) } else if waiting { amber.opacity(0.42) } else { accent.opacity(0.28) };
             el = el.shadow(vec![BoxShadow {
-                color: accent.opacity(if flashing { 0.6 } else { 0.28 }),
+                color: glow,
                 offset: point(px(0.0), px(0.0)),
                 blur_radius: px(40.0),
                 spread_radius: px(-10.0),
@@ -1510,9 +1671,10 @@ fn pill(text: SharedString) -> Div {
         .px(px(14.0))
         .py(px(7.0))
         .rounded(px(999.0))
-        .bg(rgb(SURFACE_2))
+        .relative()
+        .child(crate::glass::pane(999.0, crate::glass::Pane::Menu))
         .border_1()
-        .border_color(rgba(0xffffff10))
+        .border_color(rgba(0xffffff1c))
         .text_size(px(13.0))
         .text_color(rgb(INK))
         .whitespace_nowrap()
@@ -1539,6 +1701,14 @@ impl Render for Shell {
         for (view, bytes) in std::mem::take(&mut self.pending_input) {
             view.update(cx, |v, _| v.send_input(&bytes));
         }
+        self.refresh_backdrop(window, cx);
+        self.waiting = {
+            let list = self.visible_agents();
+            list.iter().filter(|a| a.state == crate::agents::State::YourTurn).filter_map(|a| self.agent_tile(a)).collect()
+        };
+        let covered = self.overlay_open() || self.ov.showing() || self.drag.is_some() || self.ext_drag.is_some() || self.tab_menu.is_some();
+        crate::sprites::begin(!covered, self.anim_tick);
+        crate::widgets::SPRITE_PACE.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flashes.retain(|_, t| t.elapsed() < Duration::from_millis(800));
         if self.animate() || !self.flashes.is_empty() {
             window.request_animation_frame();
@@ -1549,7 +1719,7 @@ impl Render for Shell {
             .id("shell")
             .size_full()
             .relative()
-            .bg(rgb(VOID))
+            .child(crate::glass::backdrop())
             .font_family("Segoe UI Variable Text")
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(Self::on_key))
@@ -1568,7 +1738,7 @@ impl Render for Shell {
                     .text_size(px(15.0))
                     .text_color(rgb(DIM))
                     .pb(px(DOCK_H))
-                    .child("Press Alt+Enter for a terminal, or drag any window here"),
+                    .child(if self.space == 0 { "Press Alt+Enter for a terminal, or drag any window here" } else { "An empty space. Alt+Enter for a terminal, Alt+K to find anything, Alt+1 to go back" }),
             );
         }
 
@@ -1610,7 +1780,8 @@ impl Render for Shell {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             let Some(ch) = this.tree.split_at_mut(&path) else { return };
-                            let (wa, wb) = (ch[index].weight(), ch[index + 1].weight());
+                            let (Some(ca), Some(cb)) = (ch.get(index), ch.get(index + 1)) else { return };
+                            let (wa, wb) = (ca.weight(), cb.weight());
                             let start: f32 = if horiz { ev.position.x.into() } else { ev.position.y.into() };
                             this.div_drag = Some(DivDrag {
                                 path: path.clone(),
@@ -1696,6 +1867,7 @@ impl Render for Shell {
         if let Some(p) = self.panel {
             root = root.child(self.panel_el(p, cx));
         }
+        root = root.children(self.palette_el(window, cx));
         if self.launcher.open {
             root = root.child(self.launcher_el(window, cx));
         }

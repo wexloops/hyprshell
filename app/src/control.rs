@@ -42,13 +42,12 @@ pub(crate) fn same(a: &str, b: &str) -> bool {
 pub fn start() -> Option<mpsc::Receiver<Request>> {
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
-    // The file lives in the per-user %LOCALAPPDATA%, which other accounts can't read.
     let tok = token()?;
     let path = info_path()?;
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    std::fs::write(&path, json!({ "port": port, "token": tok, "pid": std::process::id() }).to_string()).ok()?;
+    crate::sys::write_private(&path, &json!({ "port": port, "token": tok, "pid": std::process::id() }).to_string()).ok()?;
     let (tx, rx) = mpsc::channel::<Request>();
     std::thread::Builder::new()
         .name("hg-control".into())
@@ -126,6 +125,15 @@ fn shape_named(s: &str) -> Option<Option<f32>> {
         .map(|(_, a)| *a)
 }
 
+/// Spaces are numbered from 1 outside.
+fn space_arg(a: &Value) -> Result<usize, String> {
+    a.get("space")
+        .and_then(|v| v.as_u64())
+        .filter(|n| (1..=crate::spaces::SPACES as u64).contains(n))
+        .map(|n| n as usize - 1)
+        .ok_or("space must be 1 to 9".to_string())
+}
+
 fn quote_sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -166,9 +174,10 @@ impl Shell {
                 ids.sort();
                 for id in ids {
                     let t = &self.tiles[&id];
+                    let away = self.space_of(id);
                     let place = if self.minimized.contains(&id) {
                         "minimized"
-                    } else if self.rail.contains(&id) {
+                    } else if self.rail.contains(&id) || away.is_some_and(|n| self.stowed[n].rail.contains(&id)) {
                         "side rail"
                     } else {
                         "main"
@@ -181,6 +190,9 @@ impl Shell {
                         "where": place,
                         "focused": self.focus == Some(id),
                     });
+                    if place != "minimized" {
+                        o["space"] = json!(away.unwrap_or(self.space) + 1);
+                    }
                     if let Kind::Term(tm) = &t.kind {
                         o["tabs"] = json!(tm.tabs.iter().map(|x| x.title.to_string()).collect::<Vec<_>>());
                         o["active_tab"] = json!(tm.active);
@@ -196,7 +208,6 @@ impl Shell {
                 json!(v)
             }
             "new_terminal" => {
-                let id = self.new_terminal_id(window, cx).ok_or("Couldn't start a terminal")?;
                 let mut lines: Vec<String> = Vec::new();
                 if let Some(dir) = s("cwd") {
                     if dir.chars().any(|c| c.is_control()) {
@@ -218,11 +229,21 @@ impl Shell {
                 if let Some(c) = s("command") {
                     lines.push(c);
                 }
+                let id = self.new_terminal_id(window, cx).ok_or("Couldn't start a terminal")?;
                 if !lines.is_empty() {
+                    let Kind::Term(tm) = &self.tiles[&id].kind else {
+                        return Err("Expected a terminal".into());
+                    };
+                    let target = tm.view().downgrade();
                     let text: String = lines.iter().map(|l| format!("{l}\r")).collect();
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(1200)).await;
-                        this.update(cx, |s, _| s.send_to_term(id, text.as_bytes())).ok();
+                        // A tab switch during startup must never redirect this command.
+                        this.update(cx, |s, _| {
+                            if let Some(view) = target.upgrade() {
+                                s.pending_input.push((view, text.into_bytes()));
+                            }
+                        }).ok();
                     })
                     .detach();
                 }
@@ -233,9 +254,10 @@ impl Shell {
                     Some(i) => i as TileId,
                     None => self.focus.filter(|f| matches!(self.tiles.get(f).map(|t| &t.kind), Some(Kind::Term(_)))).ok_or("No terminal is focused; pass tile_id")?,
                 };
-                if !matches!(self.tiles.get(&id).map(|t| &t.kind), Some(Kind::Term(_))) {
+                let Some(Kind::Term(tm)) = self.tiles.get(&id).map(|t| &t.kind) else {
                     return Err("That tile isn't a terminal".into());
-                }
+                };
+                let previous = tm.tabs.len();
                 let shell = s("shell");
                 if let Some(sh) = shell.as_deref() {
                     if !["wsl", "pwsh", "cmd"].contains(&sh) {
@@ -247,6 +269,9 @@ impl Shell {
                     Kind::Term(tm) => tm.tabs.len(),
                     _ => 0,
                 };
+                if tabs <= previous {
+                    return Err("Couldn't start a terminal tab".into());
+                }
                 json!({ "tile_id": id, "tabs": tabs })
             }
             "list_sessions" => {
@@ -280,19 +305,75 @@ impl Shell {
             }
             "focus_tile" => {
                 let id = self.tile_arg(a)?;
-                if self.minimized.contains(&id) {
-                    self.restore(id, window, cx);
-                } else {
-                    self.zoom = None;
-                    self.set_focus(id, window, cx);
-                    self.flash(id);
-                }
+                self.reveal(id, window, cx);
                 json!({ "focused": id })
             }
             "close_tile" => {
                 let id = self.tile_arg(a)?;
                 self.close_tile(id, cx);
                 json!({ "closed": id })
+            }
+            "go_to_space" => {
+                let n = space_arg(a)?;
+                self.go_space(n, cx);
+                json!({ "space": n + 1 })
+            }
+            "move_to_space" => {
+                let id = self.tile_arg(a)?;
+                let n = space_arg(a)?;
+                self.send_to_space(id, n, cx);
+                json!({ "tile_id": id, "space": n + 1 })
+            }
+            "set_look" => {
+                let named = |list: &[(&'static str, &'static str)], v: &str| list.iter().map(|x| x.0).find(|k| k.eq_ignore_ascii_case(v));
+                if let Some(v) = s("backdrop") {
+                    let k = named(&crate::glass::BACKDROPS, &v).filter(|k| *k != "picture").ok_or("backdrop must be aurora, ember, tide, graphite or black")?;
+                    self.set_backdrop(k, window, cx);
+                }
+                if let Some(v) = s("glass") {
+                    self.set_glass(named(&crate::glass::LEVELS, &v).ok_or("glass must be clear, frosted, dense or off")?, cx);
+                }
+                json!({ "backdrop": self.config.backdrop, "glass": self.config.glass })
+            }
+            // Drives the interface for screenshots and the demo video. Test windows only.
+            "ui" if self.test => {
+                if let Some(v) = a.get("palette") {
+                    match v.as_str() {
+                        None => self.close_palette(cx),
+                        Some(t) => {
+                            if self.palette.is_none() {
+                                self.toggle_palette(window, cx);
+                            }
+                            self.palette_type(t, cx);
+                        }
+                    }
+                }
+                if let Some(k) = s("key") {
+                    let keystroke = Keystroke::parse(&k).map_err(|e| e.to_string())?;
+                    // Keys reach the shell through the window, and this runs inside the shell.
+                    window.defer(cx, move |window, cx| {
+                        window.dispatch_keystroke(keystroke, cx);
+                    });
+                }
+                match s("panel").as_deref() {
+                    Some("shortcuts") => self.panel = Some(crate::topbar::Panel::Shortcuts),
+                    Some("settings") => self.panel = Some(crate::topbar::Panel::Settings),
+                    Some(_) => self.close_overlays(cx),
+                    None => {}
+                }
+                if a.get("overview").is_some() {
+                    self.toggle_overview(window, cx);
+                }
+                if let Some(v) = a.get("look").and_then(|v| v.as_array()).filter(|v| v.len() == 2) {
+                    self.ov_look(v[0].as_f64().unwrap_or(0.0) as f32, v[1].as_f64().unwrap_or(0.0) as f32);
+                }
+                // What a click on the capsule in the top bar does.
+                if a.get("waiting").is_some() {
+                    if let Some(w) = self.visible_agents().into_iter().find(|x| x.state == crate::agents::State::YourTurn) {
+                        self.agent_click(&w, window, cx);
+                    }
+                }
+                json!({ "focus": self.focus, "space": self.space + 1, "zoom": self.zoom, "palette": self.palette.as_ref().map(|p| p.query.clone()) })
             }
             "minimize_tile" => {
                 let id = self.tile_arg(a)?;

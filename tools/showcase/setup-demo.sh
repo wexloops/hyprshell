@@ -2,7 +2,7 @@
 # Builds the fictional terminal scenes for HYPRSHELL press images in /tmp/hyprshell-demo.
 set -e
 D=/tmp/hyprshell-demo
-rm -rf "$D"; mkdir -p "$D/nebula-renderer" "$D/spore-sim"
+rm -rf "$D"; mkdir -p "$D/nebula-renderer" "$D/spore-sim" "$D/atlas-api" "$D/orbit-site"
 cat > "$D/render.sh" <<'R'
 #!/bin/bash
 g=$'\e[32m'; d=$'\e[2m'; b=$'\e[1m'; c=$'\e[36m'; m=$'\e[35m'; y=$'\e[33m'; r=$'\e[0m'
@@ -15,6 +15,20 @@ printf "  ${c}%-34s${r} ${g}done${r}  ${d}%s${r}\n" "pass 2/3  volumetrics" "9 m
 printf "  ${m}%-34s${r} ${y}%s${r}${d}%s${r} %s\n" "pass 3/3  bloom + grade" "████████████████████" "░░░░" " 83%  frame 1992/2400"
 echo
 echo "  ${d}gpu${r} 97%   ${d}vram${r} 14.6 GB   ${d}eta${r} 2 min 05 s"
+echo
+R
+cat > "$D/agent.sh" <<'R'
+#!/bin/bash
+d=$'\e[2m'; b=$'\e[1m'; g=$'\e[32m'; y=$'\e[33m'; c=$'\e[36m'; r=$'\e[0m'
+echo "${d}>${r} Add rate limiting to the public endpoints"
+echo
+echo "${c}*${r} Read ${b}src/router.ts${r} and ${b}src/keys.ts${r}"
+echo "${c}*${r} Wrote ${b}src/limits.ts${r}  ${g}+84${r}"
+echo "${c}*${r} Ran the tests  ${g}212 passed${r}"
+echo
+echo "Done. Limits are per key, 600 a minute, with a 429 and Retry-After."
+echo
+echo "${y}Want me to add the dashboard?${r}"
 echo
 R
 cd "$D/spore-sim"

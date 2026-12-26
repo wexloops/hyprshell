@@ -162,7 +162,16 @@ impl TerminalState {
         // Create a default configuration
         // The Config struct controls various terminal behaviors like scrolling history
         let config = Config::default();
+        Self::with_config(cols, rows, config, event_proxy)
+    }
 
+    /// Like [`new`](Self::new) with a scrollback length in lines.
+    pub fn with_scrollback(cols: usize, rows: usize, scrollback: usize, event_proxy: GpuiEventProxy) -> Self {
+        let config = Config { scrolling_history: scrollback, ..Config::default() };
+        Self::with_config(cols, rows, config, event_proxy)
+    }
+
+    fn with_config(cols: usize, rows: usize, config: Config, event_proxy: GpuiEventProxy) -> Self {
         // Create dimensions for terminal initialization
         let dimensions = TermDimensions::new(cols, rows);
 
@@ -348,7 +357,9 @@ impl TerminalState {
     ///
     /// The current number of columns.
     pub fn cols(&self) -> usize {
-        self.cols
+        // The live grid: the view resizes the Term directly while painting.
+        use alacritty_terminal::grid::Dimensions as _;
+        self.term.lock().columns()
     }
 
     /// Get the number of rows in the terminal.
@@ -357,7 +368,8 @@ impl TerminalState {
     ///
     /// The current number of rows.
     pub fn rows(&self) -> usize {
-        self.rows
+        use alacritty_terminal::grid::Dimensions as _;
+        self.term.lock().screen_lines()
     }
 
     /// Get a cloned reference to the underlying terminal Arc.

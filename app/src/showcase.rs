@@ -115,6 +115,45 @@ pub fn feed() -> Vec<crate::media::Made> {
     .collect()
 }
 
+/// A workstation in the middle of a render: made-up numbers that move like real ones.
+pub fn numbers(s: &mut crate::prof::Stats, pass: u64) {
+    let wave = |i: u64, mid: f32, swing: f32, speed: f32| {
+        let t = i as f32 * speed;
+        mid + swing * (t.sin() * 0.6 + (t * 2.7 + 1.0).sin() * 0.4)
+    };
+    (s.vram.max, s.ram.max, s.gpu_temp) = (24.0, 64.0, 61.0);
+    let series = [
+        (&mut s.gpu, 94.0, 5.0, 0.7),
+        (&mut s.vram, 14.6, 0.5, 0.3),
+        (&mut s.cpu, 38.0, 14.0, 0.5),
+        (&mut s.ram, 23.0, 1.5, 0.2),
+        (&mut s.net_down, 2.4, 2.0, 0.9),
+        (&mut s.net_up, 0.6, 0.5, 0.8),
+        (&mut s.disk_read, 48.0, 40.0, 0.6),
+        (&mut s.disk_write, 110.0, 80.0, 0.4),
+    ];
+    for (ser, mid, swing, speed) in series {
+        ser.hist.clear();
+        for i in 0..crate::prof::HISTORY as u64 {
+            ser.push(wave(pass + i, mid, swing, speed));
+        }
+    }
+    for ser in [&mut s.net_down, &mut s.net_up, &mut s.disk_read, &mut s.disk_write] {
+        ser.max = ser.hist.iter().copied().fold(1.0, f32::max);
+    }
+    s.cores = (0..16).map(|c| wave(pass + c * 5, 38.0, 30.0, 0.5).clamp(2.0, 100.0)).collect();
+}
+
+const STOCK: [&str; 9] = ["File Explorer", "Notepad", "Paint", "Calculator", "Settings", "Snipping Tool", "Clock", "Photos", "Task Manager"];
+
+/// Only apps that come with Windows, so what's installed here doesn't show up in search.
+pub fn stock(apps: Vec<crate::apps::AppEntry>) -> Vec<crate::apps::AppEntry> {
+    if !on() {
+        return apps;
+    }
+    apps.into_iter().filter(|a| STOCK.iter().any(|s| a.name.eq_ignore_ascii_case(s))).collect()
+}
+
 /// A few everyday Windows apps for the dock.
 pub fn pins(apps: &[crate::apps::AppEntry]) -> Vec<String> {
     ["File Explorer", "Notepad", "Paint", "Calculator", "Settings"]

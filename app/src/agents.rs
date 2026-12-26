@@ -104,14 +104,32 @@ pub fn start() -> Shared {
         .name("hg-agents".into())
         .spawn(move || {
             let mut cache: HashMap<PathBuf, (u64, Parsed)> = HashMap::new();
+            let mut last_sig = 0u64;
             loop {
                 let list = scan(&mut cache);
+                // Redraws follow the version: move it only when something you can see changed
+                // (ages count in coarse steps, or every pass would look new).
+                let sig = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    for a in &list {
+                        let mut b = a.clone();
+                        b.age_secs = if b.age_secs < 60 { b.age_secs / 5 } else { 12 + b.age_secs / 60 };
+                        format!("{b:?}").hash(&mut h);
+                    }
+                    h.finish()
+                };
                 {
                     let mut s = out.lock();
-                    s.0 += 1;
+                    if sig != last_sig {
+                        s.0 += 1;
+                    }
                     s.1 = list;
                 }
-                std::thread::sleep(Duration::from_millis(1000));
+                last_sig = sig;
+                // Nothing running lately: look less often.
+                let busy = out.lock().1.iter().any(|a| a.state != State::Idle);
+                std::thread::sleep(Duration::from_millis(if busy { 1000 } else { 2500 }));
             }
         })
         .ok();

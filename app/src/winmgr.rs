@@ -33,7 +33,6 @@ pub enum WinEvent {
     MoveSizeStart(Hwnd),
     MoveSizeEnd(Hwnd),
     MinimizeStart(Hwnd),
-    LocationChange(Hwnd),
 }
 
 static EVENTS: OnceLock<Mutex<mpsc::Sender<WinEvent>>> = OnceLock::new();
@@ -58,7 +57,6 @@ unsafe extern "system" fn hook_proc(
         EVENT_SYSTEM_MOVESIZESTART => WinEvent::MoveSizeStart(h),
         EVENT_SYSTEM_MOVESIZEEND => WinEvent::MoveSizeEnd(h),
         EVENT_SYSTEM_MINIMIZESTART => WinEvent::MinimizeStart(h),
-        EVENT_OBJECT_LOCATIONCHANGE => WinEvent::LocationChange(h),
         _ => return,
     };
     if let Some(tx) = EVENTS.get() {
@@ -77,7 +75,6 @@ pub fn install_hooks() -> mpsc::Receiver<WinEvent> {
         (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW),
-        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     ];
     for (a, b) in ranges {
         unsafe {
@@ -97,13 +94,40 @@ pub fn is_minimized(h: Hwnd) -> bool {
     unsafe { IsIconic(h as HWND) != 0 }
 }
 
+/// Shown by its app (not hidden with SW_HIDE). Minimized windows count as shown.
+pub fn is_shown(h: Hwnd) -> bool {
+    unsafe { IsWindowVisible(h as HWND) != 0 }
+}
+
+/// The full rect (x, y, w, h) of the monitor a window is on.
+pub fn monitor_rect(h: Hwnd) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    unsafe {
+        let mon = MonitorFromWindow(h as HWND, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if mon.is_null() || GetMonitorInfoW(mon, &mut mi) == 0 {
+            return None;
+        }
+        let r = mi.rcMonitor;
+        Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+    }
+}
+
+/// Move and size a window to a rect (x, y, w, h) without activating it or changing the stack.
+pub fn move_to(h: Hwnd, r: (i32, i32, i32, i32)) {
+    unsafe {
+        SetWindowPos(h as HWND, std::ptr::null_mut(), r.0, r.1, r.2, r.3, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 pub fn title(h: Hwnd) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetWindowTextW(h as HWND, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-fn class_name(h: Hwnd) -> String {
+pub(crate) fn class_name(h: Hwnd) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(h as HWND, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
@@ -293,8 +317,24 @@ pub struct Saved {
 
 /// Remember how a window looked before the shell took it.
 pub fn save(h: Hwnd) -> Saved {
-    let maximized = unsafe { IsZoomed(h as HWND) != 0 };
-    Saved { rect: window_rect(h), maximized }
+    unsafe {
+        let hw = h as HWND;
+        let maximized = IsZoomed(hw) != 0;
+        // A minimized window reports a parking spot far off screen, a maximized one the whole
+        // monitor: ask where it sits when restored instead, so that is where it goes back.
+        if maximized || IsIconic(hw) != 0 {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hw, &mut wp) != 0 {
+                let r = wp.rcNormalPosition;
+                if r.right > r.left && r.bottom > r.top {
+                    let maximized = maximized || (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
+                    return Saved { rect: (r.left, r.top, r.right - r.left, r.bottom - r.top), maximized };
+                }
+            }
+        }
+        Saved { rect: window_rect(h), maximized }
+    }
 }
 
 pub fn prepare(h: Hwnd) {
@@ -336,10 +376,84 @@ pub fn remember_managed(h: Hwnd, s: Saved) {
     let mut m = MANAGED.lock();
     m.retain(|(x, _)| *x != h);
     m.push((h, s));
+    persist(&m);
 }
 
 pub fn forget_managed(h: Hwnd) {
-    MANAGED.lock().retain(|(x, _)| *x != h);
+    let mut m = MANAGED.lock();
+    m.retain(|(x, _)| *x != h);
+    persist(&m);
+}
+
+/// Set once by the real shell (not test windows): the list of held windows is also kept on disk,
+/// so the next start can hand them back after a hard kill (Task Manager, power loss of the GPU
+/// driver) that no panic hook sees.
+static PERSIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn managed_file() -> Option<std::path::PathBuf> {
+    crate::apps::data_dir().map(|d| d.join("managed.json"))
+}
+
+fn window_pid(h: Hwnd) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h as HWND, &mut pid) };
+    pid
+}
+
+fn persist(m: &[(Hwnd, Saved)]) {
+    if !PERSIST.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(path) = managed_file() else { return };
+    if m.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let rows: Vec<serde_json::Value> = m
+        .iter()
+        .map(|(h, s)| serde_json::json!({ "hwnd": h, "pid": window_pid(*h), "rect": [s.rect.0, s.rect.1, s.rect.2, s.rect.3], "maximized": s.maximized }))
+        .collect();
+    let _ = std::fs::write(path, serde_json::Value::Array(rows).to_string());
+}
+
+/// Parse a saved list of held windows: (hwnd, pid, how it looked).
+pub(crate) fn parse_managed(text: &str) -> Vec<(Hwnd, u32, Saved)> {
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(text) else { return vec![] };
+    rows.iter()
+        .filter_map(|r| {
+            let rect = r.get("rect")?.as_array()?;
+            let n = |i: usize| rect.get(i).and_then(|v| v.as_i64()).map(|v| v as i32);
+            let (w, h) = (n(2)?, n(3)?);
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            Some((
+                r.get("hwnd")?.as_i64()? as Hwnd,
+                r.get("pid")?.as_u64()? as u32,
+                Saved { rect: (n(0)?, n(1)?, w, h), maximized: r.get("maximized").and_then(|v| v.as_bool()).unwrap_or(false) },
+            ))
+        })
+        .collect()
+}
+
+/// Start of a real shell run: windows a previous run still held when it died go back where they
+/// were, visible and uncut. Returns how many. Then starts keeping this run's list on disk.
+pub fn recover_from_last_run() -> usize {
+    let mut n = 0;
+    if let Some(path) = managed_file() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for (h, pid, s) in parse_managed(&text) {
+                // Handles get reused: only touch a window that still belongs to the same process.
+                if is_window(h) && window_pid(h) == pid {
+                    restore(h, s);
+                    n += 1;
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    PERSIST.store(true, std::sync::atomic::Ordering::Relaxed);
+    n
 }
 
 /// Panic path: every window the shell still holds goes back where it was, visible and uncut.

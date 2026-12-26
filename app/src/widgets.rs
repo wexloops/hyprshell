@@ -215,93 +215,111 @@ pub(crate) fn invader(session: &str) -> [[u16; INV_H]; 2] {
 
 /// Draws an invader in its state: working ones march, bob and fire; waiting ones blink an
 /// exclamation mark; idle ones sleep.
+/// The liveliest invader drawn in the last frame (0 none, 1 asleep, 2 waiting, 3 working). The
+/// animation clock follows it, so a window with no invader on it is never redrawn for them.
+pub(crate) static SPRITE_PACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 pub(crate) fn sprite_canvas(bits: [[u16; INV_H]; 2], state: State, tick: u64, seed: u64, color: Hsla, height: f32) -> impl IntoElement {
+    let pace = match state {
+        State::Working => 3,
+        State::YourTurn => 2,
+        _ => 1,
+    };
+    SPRITE_PACE.fetch_max(pace, std::sync::atomic::Ordering::Relaxed);
     canvas(
         move |_, _, _| (),
         move |b, _, window, _| {
-            let w: f32 = b.size.width.into();
-            let h: f32 = b.size.height.into();
-            let ps = ((h / (INV_H as f32 + 6.0)).min(w / (INV_W as f32 + 4.0))).floor().max(1.0);
-            let t = tick.wrapping_add(seed % 13);
-            let (frame, bob) = match state {
-                State::Working => (((t / 3) % 2) as usize, if (t / 4) % 2 == 0 { 0.0 } else { ps }),
-                State::YourTurn => (0, if (t / 8) % 2 == 0 { 0.0 } else { ps * 0.5 }),
-                State::Idle => (0, 0.0),
-            };
-            let sw = INV_W as f32 * ps;
-            let sh = INV_H as f32 * ps;
-            let ox = b.origin.x + px(((w - sw) / 2.0).floor());
-            let oy = b.origin.y + px((h - sh - ps * 2.0).floor() + bob);
-            let px_at = |x: f32, y: f32, s: f32, c: Hsla, window: &mut Window| {
-                window.paint_quad(fill(Bounds { origin: point(x.into(), y.into()), size: size(px(s), px(s)) }, c));
-            };
-            let _ = px_at;
-            for (r, row) in bits[frame].iter().enumerate() {
-                for c in 0..INV_W {
-                    if row & (1 << c) == 0 {
-                        continue;
-                    }
-                    let x = ox + px(c as f32 * ps);
-                    let y = oy + px(r as f32 * ps);
-                    // Soft bloom behind each lit pixel, then the pixel.
-                    if state != State::Idle {
-                        window.paint_quad(fill(
-                            Bounds { origin: point(x - px(ps), y - px(ps)), size: size(px(ps * 3.0), px(ps * 3.0)) },
-                            color.opacity(0.07),
-                        ));
-                    }
-                    window.paint_quad(fill(
-                        Bounds { origin: point(x, y), size: size(px(ps - 1.0), px(ps - 1.0)) },
-                        color,
-                    ));
-                }
-            }
-            let cx_ = ox + px(sw / 2.0 - ps / 2.0);
-            match state {
-                State::Working => {
-                    // A shot rising from the head every few ticks.
-                    let travel = (t % 10) as f32;
-                    if travel < 7.0 {
-                        let y = oy - px(ps * (1.0 + travel * 1.2));
-                        if f32::from(y) > f32::from(b.origin.y) {
-                            window.paint_quad(fill(
-                                Bounds { origin: point(cx_, y), size: size(px(ps), px(ps * 2.0)) },
-                                color.opacity(1.0 - travel / 8.0),
-                            ));
-                        }
-                    }
-                }
-                State::YourTurn => {
-                    if (t / 5) % 2 == 0 {
-                        let y = oy - px(ps * 5.0);
-                        window.paint_quad(fill(Bounds { origin: point(cx_, y), size: size(px(ps), px(ps * 2.0)) }, color));
-                        window.paint_quad(fill(
-                            Bounds { origin: point(cx_, y + px(ps * 3.0)), size: size(px(ps), px(ps)) },
-                            color,
-                        ));
-                    }
-                }
-                State::Idle => {
-                    // Two small z's drifting up and fading.
-                    for k in 0..2u64 {
-                        let phase = ((t + k * 9) % 18) as f32 / 18.0;
-                        let zx = ox + px(sw + ps * (1.0 + phase * 2.0));
-                        let zy = oy - px(ps * phase * 6.0);
-                        let a = (1.0 - phase) * 0.8;
-                        let z = ps.max(2.0) * 0.6;
-                        for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (1.0, 1.0), (0.0, 2.0), (1.0, 2.0), (2.0, 2.0)] {
-                            window.paint_quad(fill(
-                                Bounds { origin: point(zx + px(dx * z), zy + px(dy * z)), size: size(px(z), px(z)) },
-                                color.opacity(a),
-                            ));
-                        }
-                    }
-                }
+            let sprite = crate::sprites::Sprite { bounds: b, mask: window.content_mask(), bits, state, seed, color };
+            if let Some(sprite) = crate::sprites::take(sprite) {
+                paint_invader(&sprite, tick, window);
             }
         },
     )
     .w_full()
     .h(px(height))
+}
+
+pub(crate) fn paint_invader(sprite: &crate::sprites::Sprite, tick: u64, window: &mut Window) {
+    let crate::sprites::Sprite { bounds: b, bits, state, seed, color, .. } = *sprite;
+    let w: f32 = b.size.width.into();
+    let h: f32 = b.size.height.into();
+    let ps = ((h / (INV_H as f32 + 6.0)).min(w / (INV_W as f32 + 4.0))).floor().max(1.0);
+    let t = tick.wrapping_add(seed % 13);
+    let (frame, bob) = match state {
+        State::Working => (((t / 3) % 2) as usize, if (t / 4) % 2 == 0 { 0.0 } else { ps }),
+        State::YourTurn => (0, if (t / 8) % 2 == 0 { 0.0 } else { ps * 0.5 }),
+        State::Idle => (0, 0.0),
+    };
+    let sw = INV_W as f32 * ps;
+    let sh = INV_H as f32 * ps;
+    let ox = b.origin.x + px(((w - sw) / 2.0).floor());
+    let oy = b.origin.y + px((h - sh - ps * 2.0).floor() + bob);
+    let px_at = |x: f32, y: f32, s: f32, c: Hsla, window: &mut Window| {
+        window.paint_quad(fill(Bounds { origin: point(x.into(), y.into()), size: size(px(s), px(s)) }, c));
+    };
+    let _ = px_at;
+    for (r, row) in bits[frame].iter().enumerate() {
+        for c in 0..INV_W {
+            if row & (1 << c) == 0 {
+                continue;
+            }
+            let x = ox + px(c as f32 * ps);
+            let y = oy + px(r as f32 * ps);
+            // Soft bloom behind each lit pixel, then the pixel.
+            if state != State::Idle {
+                window.paint_quad(fill(
+                    Bounds { origin: point(x - px(ps), y - px(ps)), size: size(px(ps * 3.0), px(ps * 3.0)) },
+                    color.opacity(0.07),
+                ));
+            }
+            window.paint_quad(fill(
+                Bounds { origin: point(x, y), size: size(px(ps - 1.0), px(ps - 1.0)) },
+                color,
+            ));
+        }
+    }
+    let cx_ = ox + px(sw / 2.0 - ps / 2.0);
+    match state {
+        State::Working => {
+            // A shot rising from the head every few ticks.
+            let travel = (t % 10) as f32;
+            if travel < 7.0 {
+                let y = oy - px(ps * (1.0 + travel * 1.2));
+                if f32::from(y) > f32::from(b.origin.y) {
+                    window.paint_quad(fill(
+                        Bounds { origin: point(cx_, y), size: size(px(ps), px(ps * 2.0)) },
+                        color.opacity(1.0 - travel / 8.0),
+                    ));
+                }
+            }
+        }
+        State::YourTurn => {
+            if (t / 5) % 2 == 0 {
+                let y = oy - px(ps * 5.0);
+                window.paint_quad(fill(Bounds { origin: point(cx_, y), size: size(px(ps), px(ps * 2.0)) }, color));
+                window.paint_quad(fill(
+                    Bounds { origin: point(cx_, y + px(ps * 3.0)), size: size(px(ps), px(ps)) },
+                    color,
+                ));
+            }
+        }
+        State::Idle => {
+            // Two small z's drifting up and fading.
+            for k in 0..2u64 {
+                let phase = ((t + k * 9) % 18) as f32 / 18.0;
+                let zx = ox + px(sw + ps * (1.0 + phase * 2.0));
+                let zy = oy - px(ps * phase * 6.0);
+                let a = (1.0 - phase) * 0.8;
+                let z = ps.max(2.0) * 0.6;
+                for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (1.0, 1.0), (0.0, 2.0), (1.0, 2.0), (2.0, 2.0)] {
+                    window.paint_quad(fill(
+                        Bounds { origin: point(zx + px(dx * z), zy + px(dy * z)), size: size(px(z), px(z)) },
+                        color.opacity(a),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 impl Shell {
@@ -313,9 +331,7 @@ impl Shell {
 
     pub(crate) fn toggle_widget(&mut self, w: Widget, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.widget_tile(w) {
-            self.zoom = None;
-            self.set_focus(id, window, cx);
-            self.flash(id);
+            self.reveal(id, window, cx);
             return;
         }
         let id = self.add_widget(w);
@@ -511,6 +527,10 @@ impl Shell {
 
     /// The terminal tile a session is running in, if it's one of ours.
     pub(crate) fn agent_tile(&self, a: &agents::Agent) -> Option<TileId> {
+        if crate::showcase::on() {
+            let end = format!("/{}", a.project);
+            return self.tiles.iter().find(|(_, t)| t.title.ends_with(&end)).map(|(id, _)| *id);
+        }
         let mut best: Option<(TileId, SystemTime)> = None;
         for (id, t) in &self.tiles {
             let Kind::Term(tm) = &t.kind else { continue };
@@ -570,18 +590,12 @@ impl Shell {
     /// nowhere to be found) a fresh terminal resuming that session.
     pub(crate) fn agent_click(&mut self, agent: &agents::Agent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.agent_tile(agent) {
-            self.zoom = None;
-            self.set_focus(id, window, cx);
-            self.flash(id);
+            self.reveal(id, window, cx);
             return;
         }
         if let Some(h) = self.agent_window(agent) {
             match self.managed_tile(h) {
-                Some(id) => {
-                    self.zoom = None;
-                    self.set_focus(id, window, cx);
-                    self.flash(id);
-                }
+                Some(id) => self.reveal(id, window, cx),
                 None if !self.desktop_mode && !self.test => self.adopt(h, None, cx),
                 None => crate::winmgr::activate(h),
             }
@@ -666,9 +680,9 @@ impl Shell {
             .px(px(8.0))
             .h(px(56.0))
             .rounded(px(18.0))
-            .bg(rgb(crate::shell::TILE_BG))
+            .child(crate::glass::pane(17.0, crate::glass::Pane::Dock))
             .border_1()
-            .border_color(rgba(0xffffff10));
+            .border_color(rgba(0xffffff18));
         for (i, a) in shown.into_iter().enumerate() {
             let color: Hsla = match a.state {
                 State::Working => rgb(ACCENT).into(),
@@ -985,7 +999,7 @@ impl Shell {
         let strip_h = if show_strip { 96.0 } else { 0.0 };
         let main_h = h - strip_h;
 
-        let mut root = div().size_full().relative().bg(rgb(0x000000));
+        let mut root = div().size_full().relative();
         let Some(cur) = cur else {
             return root
                 .flex()

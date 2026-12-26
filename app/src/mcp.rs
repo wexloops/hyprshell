@@ -16,7 +16,7 @@ fn tools() -> Value {
     let none = json!({ "type": "object", "properties": {} });
     let t = |name: &str, desc: &str, schema: Value| json!({ "name": name, "description": desc, "inputSchema": schema });
     json!([
-        t("list_tiles", "List every tile on the HYPRSHELL desktop: id, kind (terminal, app, agents, viewfinder, files, monitor), title, shape, where it is (main, side rail, minimized), and which one has focus.", none.clone()),
+        t("list_tiles", "List every tile on the HYPRSHELL desktop: id, kind (terminal, app, agents, viewfinder, files, monitor), title, shape, where it is (main, side rail, minimized), which space it is on, and which one has focus.", none.clone()),
         t("new_tab", "Open a new tab in a terminal tile. shell: wsl, pwsh or cmd (default: the user's usual shell).", json!({ "type": "object", "properties": {
             "tile_id": { "type": "integer", "description": "Terminal tile; default the focused one" },
             "shell": { "type": "string", "enum": ["wsl", "pwsh", "cmd"] }
@@ -31,6 +31,13 @@ fn tools() -> Value {
             "name": { "type": "string" } }, "required": ["name"] })),
         t("focus_tile", "Bring a tile forward and give it focus (restores it if minimized).", json!({ "type": "object", "properties": { "tile_id": id.clone() }, "required": ["tile_id"] })),
         t("close_tile", "Close a tile. Terminals end; apps get a normal close request and may ask to save.", json!({ "type": "object", "properties": { "tile_id": id.clone() }, "required": ["tile_id"] })),
+        t("go_to_space", "Switch the desktop to a space (1 to 9). Each space has its own arrangement of tiles.", json!({ "type": "object", "properties": {
+            "space": { "type": "integer", "minimum": 1, "maximum": 9 } }, "required": ["space"] })),
+        t("move_to_space", "Move a tile to another space without switching to it.", json!({ "type": "object", "properties": {
+            "tile_id": id.clone(), "space": { "type": "integer", "minimum": 1, "maximum": 9 } }, "required": ["tile_id", "space"] })),
+        t("set_look", "Change the desktop's backdrop, or how much of it the glass lets through.", json!({ "type": "object", "properties": {
+            "backdrop": { "type": "string", "enum": ["aurora", "ember", "tide", "graphite", "black"] },
+            "glass": { "type": "string", "enum": ["clear", "frosted", "dense", "off"] } } })),
         t("minimize_tile", "Minimize a tile to the dock.", json!({ "type": "object", "properties": { "tile_id": id.clone() }, "required": ["tile_id"] })),
         t("restore_tile", "Restore a minimized tile into the layout.", json!({ "type": "object", "properties": { "tile_id": id.clone() }, "required": ["tile_id"] })),
         t("set_shape", "Set a tile's shape. The layout reflows around it with no gaps.", json!({ "type": "object", "properties": {
@@ -60,7 +67,22 @@ fn forward(cmd: &str, args: Value) -> Result<Value, String> {
         Err(_) => {}
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).spawn().map_err(|e| format!("Couldn't start HYPRSHELL: {e}"))?;
+    // Detached, with no handles of ours: the desktop must not keep the MCP client's pipes open
+    // (the client would never see this server end) or live inside the client's process group.
+    let start = |flags: u32| {
+        let mut c = std::process::Command::new(&exe);
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(flags);
+        }
+        let _ = flags;
+        c.spawn()
+    };
+    const DETACHED: u32 = 0x0000_0008 | 0x0000_0200; // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    const BREAKAWAY: u32 = 0x0100_0000; // CREATE_BREAKAWAY_FROM_JOB (refused inside some jobs)
+    start(DETACHED | BREAKAWAY).or_else(|_| start(DETACHED)).map_err(|e| format!("Couldn't start HYPRSHELL: {e}"))?;
     let until = Instant::now() + Duration::from_secs(12);
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(400));

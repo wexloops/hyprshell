@@ -52,8 +52,11 @@ fn expand_env(s: &str) -> String {
     let mut out = s.to_string();
     for (k, v) in std::env::vars() {
         let pat = format!("%{k}%");
-        if out.to_lowercase().contains(&pat.to_lowercase()) {
-            let i = out.to_lowercase().find(&pat.to_lowercase()).unwrap();
+        let found = out
+            .char_indices()
+            .map(|(i, _)| i)
+            .find(|&i| out.get(i..i + pat.len()).is_some_and(|part| part.eq_ignore_ascii_case(&pat)));
+        if let Some(i) = found {
             out.replace_range(i..i + pat.len(), &v);
         }
     }
@@ -357,6 +360,10 @@ impl Shell {
 
         // A window being dragged by its own title bar: show where it would land.
         if let Some(h) = self.ext_drag {
+            if !self.ext_raised && self.shell_cursor().is_some() {
+                self.ext_raised = true;
+                self.set_layer(sys::Layer::Below(h));
+            }
             let src = self.managed_tile(h).unwrap_or(0);
             let t = self.shell_cursor().and_then(|(x, y)| self.target_at(src, x, y));
             if t != self.ext_target {
@@ -365,17 +372,25 @@ impl Shell {
             }
         }
 
-        // Pixel-art pace for the invaders: 12 steps a second while the Agents tile is visible.
-        if self.last_anim.elapsed() >= Duration::from_millis(83) {
-            let tile_visible = self
-                .widget_tile(crate::widgets::Widget::Agents)
-                .is_some_and(|id| self.zoom.is_none_or(|z| z == id));
-            let dock_agents = self.dock_visible() && !self.agents.lock().1.is_empty();
-            {
-                if !self.desktop_mode && (tile_visible || dock_agents || self.ov.showing()) {
+        // Pixel-art pace for the invaders. Each step redraws the window, so the pace follows what
+        // is on screen: 12 a second while one works, slower while they only wait or sleep, and
+        // nothing when none is showing.
+        if !self.desktop_mode && self.last_anim.elapsed() >= Duration::from_millis(83) {
+            let pace = match crate::widgets::SPRITE_PACE.load(std::sync::atomic::Ordering::Relaxed) {
+                3 => Some((83, 1)),
+                2 => Some((415, 5)),
+                1 if !self.visible_agents().is_empty() => Some((500, 6)),
+                _ => None,
+            };
+            if let Some((ms, steps)) = pace {
+                if self.last_anim.elapsed() >= Duration::from_millis(ms) {
                     self.last_anim = Instant::now();
-                    self.anim_tick = self.anim_tick.wrapping_add(1);
-                    dirty = true;
+                    self.anim_tick = self.anim_tick.wrapping_add(steps);
+                    // Only the invaders move: the rest of the desktop is reused as it was.
+                    match (&self.sprite_layer, crate::sprites::step(self.anim_tick)) {
+                        (Some(layer), true) => drop(layer.update(cx, |_, cx| cx.notify())),
+                        _ => dirty = true,
+                    }
                 }
             }
         }
@@ -405,7 +420,7 @@ impl Shell {
         // they report shifts after the move. Check what you can actually see and nudge it back.
         if self.last_fit.elapsed() > Duration::from_millis(300) {
             self.last_fit = Instant::now();
-            self.fit_windows();
+            self.fit_windows(cx);
             if let Some(m) = self.pending_toast.take() {
                 self.show_toast_for(m, 4500, cx);
             }
@@ -419,12 +434,70 @@ impl Shell {
                     sys::hide_taskbars_on(winmgr::window_rect(h));
                 }
             }
+            let before: Vec<(isize, String)> = self.windows.iter().map(|w| (w.hwnd, w.title.clone())).collect();
             self.scan_windows();
-            let v = self.stats.lock().version;
+            self.floating.retain(|h| winmgr::is_window(*h));
+            if !self.desktop_mode && !self.test {
+                // The display changed under the shell (monitor woke, resolution or scaling
+                // changed): cover it again.
+                if let Some(sh) = self.hwnd {
+                    if !sys::is_minimized(sh) && sys::is_visible(sh) {
+                        if let Some(m) = winmgr::monitor_rect(sh) {
+                            if m != winmgr::window_rect(sh) {
+                                winmgr::move_to(sh, m);
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+                // Windows that showed up cloaked or untitled were skipped when they appeared: tile
+                // them now. Ones you sent back to Windows stay floating.
+                if self.config.auto_tile && self.ext_drag.is_none() && self.drag.is_none() {
+                    let late: Vec<Hwnd> = self
+                        .windows
+                        .iter()
+                        .map(|w| w.hwnd)
+                        .filter(|h| {
+                            self.managed_tile(*h).is_none()
+                                && !self.floating.contains(h)
+                                && !self.refused.contains(h)
+                                && !winmgr::is_minimized(*h)
+                                && winmgr::auto_tileable(*h)
+                                && self.on_shell_monitor(*h)
+                        })
+                        .collect();
+                    for h in late {
+                        self.adopt(h, None, cx);
+                        dirty = true;
+                    }
+                }
+            }
+            if before.len() != self.windows.len() || before.iter().zip(&self.windows).any(|(b, w)| b.0 != w.hwnd || b.1 != w.title) {
+                dirty = true;
+            }
+            // Readouts (GPU, CPU, clock) move once a second; nothing to draw on the Windows desktop.
+            let monitor_showing = !self.desktop_mode
+                && (self.ov.showing() || self.widget_tile(crate::widgets::Widget::Monitor).is_some_and(|id| self.layout.rect(id).is_some()));
+            let v = {
+                let mut st = self.stats.lock();
+                st.watching = monitor_showing;
+                st.version
+            };
             if v != self.stats_version {
                 self.stats_version = v;
+                // The top bar shows whole percents: nothing to draw when they haven't moved.
+                let shown = {
+                    let st = self.stats.lock();
+                    (st.gpu.now.round() as i32, st.cpu.now.round() as i32)
+                };
+                let moved = std::mem::replace(&mut self.readout, shown) != shown;
+                dirty |= !self.desktop_mode && (monitor_showing || moved);
             }
-            dirty = true;
+            let minute = chrono::Local::now().format("%H%M").to_string();
+            if minute != self.clock_minute {
+                self.clock_minute = minute;
+                dirty = true;
+            }
         }
 
         if dirty {
@@ -439,12 +512,22 @@ impl Shell {
                 self.pin_exes.insert(p, exe);
             }
         }
-        let list = winmgr::app_windows(self.own_pid);
+        // Press images never show what is really open here.
+        let list = if crate::showcase::on() { vec![] } else { winmgr::app_windows(self.own_pid) };
         let mut out = Vec::with_capacity(list.len());
         for h in list {
             let key = Self::window_icon_key(h);
             self.request_icon(IconReq::Window(h, key.clone()));
             out.push(WinInfo { hwnd: h, title: winmgr::title(h), icon_key: key });
+        }
+        // App windows on other spaces are hidden, so Windows doesn't list them: the dock and the
+        // agent links still should.
+        for id in self.stowed.iter().flat_map(|s| s.ids()) {
+            if let Some(Tile { kind: Kind::Window { hwnd, icon_key, .. }, title, .. }) = self.tiles.get(&id) {
+                if !out.iter().any(|w| w.hwnd == *hwnd) && winmgr::is_window(*hwnd) {
+                    out.push(WinInfo { hwnd: *hwnd, title: title.to_string(), icon_key: icon_key.clone() });
+                }
+            }
         }
         // Keep tile titles current.
         for t in self.tiles.values_mut() {
@@ -467,6 +550,9 @@ impl Shell {
                     return false;
                 }
                 if let Some(id) = self.managed_tile(h) {
+                    if let Some(n) = self.space_of(id) {
+                        self.go_space(n, cx);
+                    }
                     self.focus = Some(id);
                     return true;
                 }
@@ -525,8 +611,10 @@ impl Shell {
                 if !self.desktop_mode && (self.managed_tile(h).is_some() || winmgr::is_app_window(h, self.own_pid)) {
                     self.ext_drag = Some(h);
                     self.ext_target = None;
-                    // Lift the shell to just under the dragged window so drop targets show.
-                    self.set_layer(sys::Layer::Below(h));
+                    self.ext_start = winmgr::window_rect(h);
+                    // The shell rises under the dragged window (to show drop targets) only once
+                    // the pointer is over it: a drag on another monitor leaves the tiles alone.
+                    self.ext_raised = false;
                     return true;
                 }
                 false
@@ -536,9 +624,18 @@ impl Shell {
                     return false;
                 }
                 self.ext_drag = None;
+                self.ext_raised = false;
                 self.set_layer(sys::Layer::Bottom);
                 let target = self.ext_target.take();
                 let over = self.shell_cursor().is_some();
+                // Pulled by an edge, not carried by the title bar: the size changed. A tiled
+                // window just snaps back to its tile; nothing is rearranged.
+                let (_, _, w0, h0) = self.ext_start;
+                let (_, _, w1, h1) = winmgr::window_rect(h);
+                if let (Some(id), true) = (self.managed_tile(h), (w1 - w0).abs() > 6 || (h1 - h0).abs() > 6) {
+                    self.force_place(id);
+                    return true;
+                }
                 match (self.managed_tile(h), over) {
                     (Some(id), true) => {
                         // Rearranged by its own title bar.
@@ -549,29 +646,24 @@ impl Shell {
                     }
                     (Some(id), false) => {
                         // Dragged off the shell: it floats again where it was dropped.
+                        self.floating.insert(h);
                         self.remove_tile(id, cx);
                     }
-                    (None, true) => self.adopt(h, target, cx),
+                    (None, true) => {
+                        self.floating.remove(&h);
+                        self.adopt(h, target, cx)
+                    }
                     (None, false) => {}
                 }
                 true
             }
             WinEvent::MinimizeStart(h) => {
+                // Its own minimize button, or Win+M: the tile goes to the dock like any
+                // minimized tile, and comes back from there. (It used to be dropped, which left
+                // "minimize all" with an empty desktop and windows floating over it.)
                 if let Some(id) = self.managed_tile(h) {
-                    self.remove_tile(id, cx);
+                    self.minimize(id, cx);
                     return true;
-                }
-                false
-            }
-            WinEvent::LocationChange(h) => {
-                // Something maximized a tiled window: put it back in its slot.
-                if self.ext_drag != Some(h) {
-                    if let Some(id) = self.managed_tile(h) {
-                        if winmgr_is_zoomed(h) {
-                            self.force_place(id);
-                            return true;
-                        }
-                    }
                 }
                 false
             }
@@ -590,7 +682,8 @@ impl Shell {
         let Some(sh) = self.hwnd else { return };
         let (ox, oy, _, _) = winmgr::window_rect(sh);
         let scale = self.scale.max(0.5);
-        if self.desktop_mode {
+        if self.desktop_mode || sys::is_minimized(sh) {
+            // Minimized, the shell reports a parking spot far off screen; tiles must not follow it.
             return;
         }
         let shell_visible = sys::is_visible(sh);
@@ -627,6 +720,13 @@ impl Shell {
                 *applied = Some(phys);
             }
         }
+        if std::mem::take(&mut self.wake_focus) && shell_visible && !self.test {
+            match self.focus.and_then(|f| self.tiles.get(&f)).map(|t| &t.kind) {
+                Some(Kind::Window { hwnd, shown: true, .. }) => winmgr::activate(*hwnd),
+                // The app that had the keyboard may just have been hidden.
+                _ => winmgr::activate(sh),
+            }
+        }
     }
 
     /// Re-place tiled windows whose visible frame drifted off their slot. A window that keeps
@@ -643,6 +743,9 @@ impl Shell {
             // Make sure the owner is on screen, then put the dialog in the middle of it.
             if self.minimized.contains(&id) {
                 return; // restoring is the user's call; the dock shows it
+            }
+            if let Some(n) = self.space_of(id) {
+                self.go_space(n, cx);
             }
             if self.zoom.is_some_and(|z| z != id) {
                 self.zoom = None;
@@ -671,12 +774,40 @@ impl Shell {
         self.pending_toast = Some(m);
     }
 
-    fn fit_windows(&mut self) {
+    fn fit_windows(&mut self, cx: &mut Context<Self>) {
         if self.desktop_mode || self.drag.is_some() || self.ext_drag.is_some() || winmgr::left_button_down() {
             return;
         }
         let mut live = std::collections::HashSet::new();
         let mut clip_notes: Vec<(Hwnd, String, i32, i32)> = Vec::new();
+        // Something maximized a tiled window (double click on its title bar, Win+Up): back to its slot.
+        let zoomed: Vec<TileId> = self
+            .tiles
+            .iter()
+            .filter(|(_, t)| matches!(&t.kind, Kind::Window { hwnd, shown: true, .. } if winmgr_is_zoomed(*hwnd)))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in zoomed {
+            self.force_place(id);
+        }
+        // An app that hid its own window (closed to the tray) while the shell was showing it:
+        // after a few looks in a row its tile goes, and the window stays hidden as the app left it.
+        let mut gone: Vec<TileId> = Vec::new();
+        for (id, t) in &self.tiles {
+            let Kind::Window { hwnd, shown: true, applied: Some(_), .. } = &t.kind else { continue };
+            if winmgr::is_window(*hwnd) && !winmgr::is_shown(*hwnd) {
+                let n = self.hidden_looks.entry(*hwnd).or_insert(0);
+                *n += 1;
+                if *n >= 5 {
+                    gone.push(*id);
+                }
+            } else {
+                self.hidden_looks.remove(hwnd);
+            }
+        }
+        for id in gone {
+            self.remove_tile(id, cx);
+        }
         for t in self.tiles.values() {
             if let Kind::Window { hwnd, .. } = &t.kind {
                 live.insert(*hwnd);
@@ -704,10 +835,18 @@ impl Shell {
                 }
             } else if off <= 1 && self.clipped.remove(hwnd) {
                 winmgr::unclip(*hwnd);
+            } else if off <= 1 && winmgr::class_name(*hwnd) == "Chrome_WidgetWin_1" && self.nudged.insert((*hwnd, *want)) {
+                // Chromium apps (Discord, Chrome, VS Code, Electron) sometimes keep drawing at their
+                // old size after someone else resizes them. Settled at the tile: nudge 2 px once;
+                // the next pass puts it back, and the real resize makes them redraw.
+                entry.1 = 0; // the put-back must not count against its tries
+                winmgr::place(*hwnd, want[0], want[1], want[2], want[3] - 2);
             }
         }
         self.fit_tries.retain(|h, _| live.contains(h));
+        self.hidden_looks.retain(|h, _| live.contains(h));
         self.clipped.retain(|h| live.contains(h));
+        self.nudged.retain(|(h, _)| live.contains(h));
         for (h, name, w, hh) in clip_notes {
             if self.clip_told.insert(h) {
                 let s = self.scale.max(0.5);
@@ -739,13 +878,7 @@ impl Shell {
         *n = n.wrapping_add(1);
         match self.managed_tile(h) {
             Some(id) => {
-                if self.minimized.contains(&id) {
-                    self.restore(id, window, cx);
-                } else {
-                    self.zoom = None;
-                    self.set_focus(id, window, cx);
-                    self.flash(id);
-                }
+                self.reveal(id, window, cx);
             }
             None if !self.desktop_mode => self.adopt(h, None, cx),
             None => winmgr::activate(h),

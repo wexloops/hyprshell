@@ -22,6 +22,10 @@ It's written in Rust on [gpui](https://www.gpui.rs), the GPU UI framework behind
 - **Agents.** The Agents widget lists your Claude Code sessions with what each is doing, what you last asked, and whether it's waiting for you. Working agents march, waiting ones blink, idle ones sleep. Click one to jump to its terminal.
 - **Viewfinder and Files.** A media browser with real thumbnails, hover-scrub video previews and metadata, and a Viewfinder tile that follows what your agents make.
 - **Monitor.** GPU, VRAM, CPU per core, RAM, network, disk throughput, drive space and the busiest processes.
+- **Spaces.** Nine of them on Alt+1 to 9, each with its own layout. Alt+Shift+1 to 9 sends the focused tile to one.
+- **Find anything.** Alt+K finds any tile, agent, app or command by a few letters.
+- **Agents that need you.** When an agent is waiting for an answer, the top bar says which one, its tile glows amber, and a click takes you to it.
+- **Glass.** Every surface is frosted glass over one of six backdrops, or your own picture, in four strengths. The tint adjusts itself so text stays readable.
 - **Overview.** Ctrl+Alt+O fans out every window in a 2.5D view, with lines from each agent to the window it runs in.
 - **Side rail, minimize, layouts.** Park small live tiles in a rail on the right, minimize to the dock, and save and restore whole arrangements.
 - **Dock and day panel.** Pinned apps, open windows, widgets, live agents, and an optional day panel with local weather, headlines and upcoming deadlines.
@@ -37,8 +41,8 @@ It's written in Rust on [gpui](https://www.gpui.rs), the GPU UI framework behind
 
 ## Install
 
-1. Download `hyprshell-1.0.0-windows-x64.zip` from [Releases](../../releases) and unzip it anywhere.
-2. Run `hyprshell.exe`.
+1. Download `hyprshell-1.1.0-windows-x64.zip` from [Releases](../../releases) and unzip it anywhere.
+2. Run `hyprshell.exe`. The program isn't code-signed, so Windows may ask before the first start: choose **More info**, then **Run anyway**.
 
 It opens fullscreen on your largest monitor. Nothing is installed and nothing changes outside its own settings folders. To remove it, quit and delete the folder.
 
@@ -55,6 +59,9 @@ The Windows taskbar stays visible by default. Turn on "Hide the Windows taskbar"
 | Ctrl+Alt+Esc | Switch between HYPRSHELL and the Windows desktop |
 | Ctrl+Alt+Q | Quit, handing every window and the taskbar back (terminals keep running) |
 | Alt+Enter | New terminal beside the focused tile |
+| Alt+K | Find any tile, agent, app or command |
+| Alt+1 to 9 | Go to a space |
+| Alt+Shift+1 to 9 | Send the tile to a space |
 | Alt+Space | Open an app into a tile |
 | Alt+W | Close the tile and the app in it |
 | Alt+B | Send an app back to Windows, still open |
@@ -66,7 +73,9 @@ The Windows taskbar stays visible by default. Turn on "Hide the Windows taskbar"
 | Alt+Arrows, Alt+Shift+Arrows | Move focus, swap with the neighbor |
 | Alt+G / V / M / P | Agents, Viewfinder, Files, Monitor |
 | Alt+D | Hide or keep the dock |
-| Ctrl+C / Ctrl+V | Copy a selection / paste in terminals |
+| Ctrl+C / Ctrl+V | Copy a selection / paste in terminals. With no selection, Ctrl+C interrupts the running command. |
+| Shift+PageUp / Shift+PageDown | Scroll terminal history one page at a time |
+| Shift+Home / Shift+End | Jump to the oldest output / return to the live prompt. Full-screen alternate-screen apps keep their navigation keys. |
 | Ctrl+Shift+T / Ctrl+Shift+W | New tab / close tab |
 | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1-9 | Next, previous, or a given tab |
 | Ctrl+= / Ctrl+- | Terminal text size |
@@ -104,7 +113,7 @@ claude mcp add hyprshell -- "C:\path\to\hyprshell.exe" mcp
 }
 ```
 
-Tools: `list_tiles`, `new_terminal`, `new_tab`, `list_sessions`, `send_to_terminal`, `open_app`, `focus_tile`, `close_tile`, `minimize_tile`, `restore_tile`, `set_shape`, `fill_screen`, `side_rail`, `open_widget`, `show_media`, `open_folder`, `list_agents`, `list_windows`, `tile_window`, `save_layout`, `list_layouts`, `restore_layout`, `notify`.
+Tools: `list_tiles`, `new_terminal`, `new_tab`, `list_sessions`, `send_to_terminal`, `open_app`, `focus_tile`, `close_tile`, `minimize_tile`, `restore_tile`, `set_shape`, `fill_screen`, `side_rail`, `open_widget`, `show_media`, `open_folder`, `list_agents`, `list_windows`, `tile_window`, `save_layout`, `list_layouts`, `restore_layout`, `go_to_space`, `move_to_space`, `set_look`, `notify`.
 
 `send_to_terminal` types into your shell, so Claude can run commands there; your MCP client asks before each tool call unless you allow it.
 

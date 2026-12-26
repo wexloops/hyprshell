@@ -161,6 +161,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "modifies the system clipboard"]
     fn test_clipboard_copy_paste() {
         // This test may fail in CI environments without display server
         let Ok(mut clipboard) = Clipboard::new() else {
@@ -193,6 +194,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "modifies the system clipboard"]
     fn test_clipboard_clear() {
         // This test may fail in CI environments without display server
         let Ok(mut clipboard) = Clipboard::new() else {

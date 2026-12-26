@@ -99,7 +99,8 @@ pub(crate) fn fixed_drives() -> Vec<(PathBuf, String)> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-        let mask = unsafe { GetLogicalDrives() };
+        // Press images: the same three drives the Monitor shows.
+        let mask = if crate::showcase::on() { 0b11100 } else { unsafe { GetLogicalDrives() } };
         (0..26u32)
             .filter(|i| mask & (1 << i) != 0)
             .map(|i| format!("{}:\\", (b'A' + i as u8) as char))

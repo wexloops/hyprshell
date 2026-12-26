@@ -83,6 +83,9 @@ pub struct GpuiEventProxy {
     /// While set, replies are dropped: saved output being replayed asks old questions, and
     /// answering them would type the answers into whatever runs now.
     pub(crate) mute: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Colors by index (0-255 palette, 256 foreground, 257 background, 258 cursor), for
+    /// answering color queries (OSC 4/10/11/12).
+    pub(crate) query_colors: std::sync::Arc<parking_lot::Mutex<Option<crate::colors::ColorPalette>>>,
 }
 
 impl GpuiEventProxy {
@@ -106,7 +109,7 @@ impl GpuiEventProxy {
     /// let proxy = GpuiEventProxy::new(tx);
     /// ```
     pub fn new(tx: Sender<TerminalEvent>) -> Self {
-        Self { tx, pty_writer: None, mute: Default::default() }
+        Self { tx, pty_writer: None, mute: Default::default(), query_colors: Default::default() }
     }
 
     /// Send terminal replies straight back to the process. ConPTY blocks at startup
@@ -166,8 +169,17 @@ impl EventListener for GpuiEventProxy {
                     let _ = w.flush();
                 }
             }
-            Event::ColorRequest(ref _index, ref _format) => {
-                // Color requests are not commonly used
+            Event::ColorRequest(index, ref format) => {
+                // Programs ask for the background color to pick a light or dark theme, and wait
+                // for the answer.
+                let rgb = self.query_colors.lock().as_ref().and_then(|p| p.color_at(index));
+                if let (Some(rgb), Some(w)) =
+                    (rgb, self.pty_writer.as_ref().filter(|_| !self.mute.load(std::sync::atomic::Ordering::SeqCst)))
+                {
+                    let mut w = w.lock();
+                    let _ = w.write_all(format(rgb).as_bytes());
+                    let _ = w.flush();
+                }
             }
             Event::TextAreaSizeRequest(ref _format) => {
                 // Text area size requests are handled internally

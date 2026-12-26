@@ -1,7 +1,7 @@
 //! The dock along the bottom and the app launcher that rises from it.
 
 use crate::apps::AppEntry;
-use crate::shell::{ACCENT, DIM, GUTTER, INK, SURFACE_2, Shell, TILE_BG};
+use crate::shell::{ACCENT, DIM, GUTTER, INK, Shell};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ fn glyph_tile(text: &str, size: f32) -> Div {
     div()
         .size(px(ICON))
         .rounded(px(9.0))
-        .bg(rgb(0x262a33))
+        .bg(rgba(0xffffff17))
         .flex()
         .items_center()
         .justify_center()
@@ -135,7 +135,10 @@ impl Shell {
                 self.launcher.sel = 0;
             }
             "up" => self.launcher.sel = self.launcher.sel.saturating_sub(1),
-            "down" => self.launcher.sel += 1,
+            "down" => {
+                let n = self.launcher_items().1.len();
+                self.launcher.sel = (self.launcher.sel + 1).min(n.saturating_sub(1));
+            }
             "enter" => {
                 let list = self.launcher_items().1;
                 if let Some(a) = list.get(self.launcher.sel.min(list.len().saturating_sub(1))).cloned() {
@@ -211,9 +214,9 @@ impl Shell {
             .px(px(8.0))
             .h(px(ITEM + 10.0))
             .rounded(px(18.0))
-            .bg(rgb(TILE_BG))
+            .child(crate::glass::pane(17.0, crate::glass::Pane::Dock))
             .border_1()
-            .border_color(rgba(0xffffff10));
+            .border_color(rgba(0xffffff18));
 
         // Apps
         let apps_glyph = div()
@@ -265,10 +268,7 @@ impl Shell {
             let h = w.hwnd;
             let item = self.dock_item(("win", i), content, Some(tiled), cx, move |this, window, cx| {
                 match this.managed_tile(h) {
-                    Some(id) => {
-                        this.zoom = None;
-                        this.set_focus(id, window, cx);
-                    }
+                    Some(id) => this.reveal(id, window, cx),
                     None => this.adopt(h, None, cx),
                 }
             });
@@ -302,7 +302,7 @@ impl Shell {
         }
         let on = |w: Widget| self.widget_tile(w).is_some().then_some(true);
         let ink: Hsla = rgb(INK).into();
-        let base = || div().size(px(ICON)).rounded(px(9.0)).bg(rgb(0x262a33)).relative();
+        let base = || div().size(px(ICON)).rounded(px(9.0)).bg(rgba(0xffffff17)).relative();
         // Agents: three nodes, one lit
         let agents_g = base()
             .child(div().absolute().left(px(7.0)).top(px(8.0)).size(px(6.0)).rounded(px(3.0)).bg(rgb(ACCENT)))
@@ -526,9 +526,9 @@ impl Shell {
             .w(px(crate::tilectl::RAIL_W))
             .h(px(vh - top - bottom))
             .rounded(px(14.0))
-            .bg(rgb(SURFACE_2))
+            .child(crate::glass::pane(13.0, crate::glass::Pane::Tile))
             .border_1()
-            .border_color(rgba(0xffffff12))
+            .border_color(rgba(0xffffff18))
             .overflow_hidden()
             .flex()
             .flex_col()

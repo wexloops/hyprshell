@@ -1,7 +1,7 @@
 //! Per-tile window controls: shape menu, side rail, minimize, fill screen, close.
 
 use crate::layout::{Rect, TileId};
-use crate::shell::{ACCENT, DIM, INK, Kind, SURFACE_2, Shell};
+use crate::shell::{ACCENT, DIM, INK, Kind, Shell};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -37,6 +37,7 @@ impl Shell {
             return;
         }
         let old = self.layout.rect(id);
+        self.unstow(id);
         self.tree.remove(id);
         self.rail.retain(|x| *x != id);
         self.minimized.push(id);
@@ -54,7 +55,13 @@ impl Shell {
 
     pub(crate) fn restore(&mut self, id: TileId, window: &mut Window, cx: &mut Context<Self>) {
         self.minimized.retain(|x| *x != id);
-        if !self.tree.contains(id) && !self.rail.contains(&id) {
+        if !self.tiles.contains_key(&id) {
+            // Its app or terminal ended while the menu was open.
+            return;
+        }
+        if let Some(n) = self.space_of(id) {
+            self.go_space(n, cx);
+        } else if !self.tree.contains(id) && !self.rail.contains(&id) {
             self.place_new(id);
         }
         self.force_place(id);
@@ -64,6 +71,10 @@ impl Shell {
     }
 
     pub(crate) fn toggle_rail(&mut self, id: TileId, cx: &mut Context<Self>) {
+        if !self.tiles.contains_key(&id) {
+            return;
+        }
+        self.unstow(id);
         if self.rail.contains(&id) {
             self.rail.retain(|x| *x != id);
             self.place_new(id);
@@ -168,9 +179,9 @@ impl Shell {
                 .w(px(150.0))
                 .p(px(5.0))
                 .rounded(px(10.0))
-                .bg(rgb(SURFACE_2))
+                .child(crate::glass::pane(9.0, crate::glass::Pane::Menu))
                 .border_1()
-                .border_color(rgba(0xffffff14))
+                .border_color(rgba(0xffffff1c))
                 .shadow(vec![BoxShadow {
                     color: hsla(0.0, 0.0, 0.0, 0.55),
                     offset: point(px(0.0), px(12.0)),
@@ -293,7 +304,7 @@ fn letter(s: &str) -> AnyElement {
     div()
         .size(px(26.0))
         .rounded(px(8.0))
-        .bg(rgb(0x262a33))
+        .bg(rgba(0xffffff17))
         .flex()
         .items_center()
         .justify_center()

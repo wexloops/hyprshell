@@ -93,6 +93,19 @@ impl Shell {
         .detach();
     }
 
+    /// Bring the session host back in the background after it went away.
+    fn reconnect_host(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let got = cx.background_executor().spawn(async { crate::host::Client::ensure() }).await;
+            this.update(cx, |s, _| match got {
+                Ok(c) => s.host = Some(c),
+                Err(e) => crate::host::log(&format!("host restart failed: {e:#}")),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn reattach_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.host.clone() else { return };
         let ours: Vec<u64> = self.session_ids();
@@ -177,9 +190,11 @@ impl Shell {
                     }
                 },
                 Err(e) => {
+                    // The host is gone (it idles out when the last terminal closes, or it
+                    // crashed). This tab runs inside the shell; a new host starts for the next.
                     crate::host::log(&format!("new session failed: {e:#}"));
-                    self.show_toast(format!("Couldn't start {}: {e}", argv[0]), cx);
-                    return None;
+                    self.host = None;
+                    self.reconnect_host(cx);
                 }
             }
         }
@@ -193,7 +208,7 @@ impl Shell {
         };
         let master = spawned.pty.master.clone();
         let key = self.next_tab_key();
-        let view = self.term_view(key, spawned.writer, spawned.reader, move |c, r| pty::resize(&master, c, r), None, cx);
+        let view = self.term_view(key, spawned.writer, spawned.reader, move |c, r| pty::resize(&master, c, r), None, None, cx);
         Some(TermTab { key, view, backend: Backend::Local(spawned.pty), path: None, born: SystemTime::now(), title: shell_label(&shell).into(), shell })
     }
 
@@ -208,7 +223,7 @@ impl Shell {
         let key = self.next_tab_key();
         let rs = att.resizer.clone();
         let replay = (!att.replay.is_empty()).then_some(att.replay);
-        let view = self.term_view(key, att.input, att.reader, move |cols, rows| rs.resize(cols, rows), replay, cx);
+        let view = self.term_view(key, att.input, att.reader, move |cols, rows| rs.resize(cols, rows), replay, att.size, cx);
         Some(TermTab {
             key,
             view,
@@ -238,6 +253,7 @@ impl Shell {
         reader: R,
         resize: impl Fn(usize, usize) + Send + Sync + 'static,
         replay: Option<Vec<u8>>,
+        size: Option<(usize, usize)>,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView>
     where
@@ -249,23 +265,33 @@ impl Shell {
         cx.new(|cx| {
             let w_title = weak.clone();
             let w_exit = weak.clone();
-            let mut v = TerminalView::new(writer, reader, crate::shell::term_config(fs), cx)
+            // Saved output is laid out for the size the session had: read it back at that size.
+            let mut config = crate::shell::term_config(fs);
+            if let Some((cols, rows)) = size {
+                config.cols = cols;
+                config.rows = rows;
+            }
+            let mut v = TerminalView::new(writer, reader, config, cx)
                 .with_resize_callback(resize)
-                .with_title_callback(move |_w, cx, title| {
+                .with_title_callback(move |cx, title| {
                     let title: SharedString = title.to_string().into();
                     let weak = w_title.clone();
                     cx.defer(move |cx| {
                         weak.update(cx, |s, cx| s.tab_titled(key, title, cx)).ok();
                     });
                 })
-                .with_exit_callback(move |_w, cx| {
+                .with_exit_callback(move |cx| {
                     let weak = w_exit.clone();
                     cx.defer(move |cx| {
                         weak.update(cx, |s, cx| s.tab_exited(key, cx)).ok();
                     });
                 });
+            // Programs copy to the system clipboard with OSC 52 (tmux, vim, remote shells).
+            v = v.with_clipboard_store_callback(|cx, text| cx.write_to_clipboard(ClipboardItem::new_string(text.to_string())));
             if let Some(bytes) = replay {
                 v.replay(&bytes);
+                // Whatever is running redraws itself once the tile has its real size.
+                v.redraw_once_sized();
             }
             v
         })
@@ -540,7 +566,7 @@ impl Shell {
             .w(px(220.0))
             .p(px(6.0))
             .rounded(px(10.0))
-            .bg(rgb(crate::shell::SURFACE_2))
+            .child(crate::glass::pane(9.0, crate::glass::Pane::Menu))
             .border_1()
             .border_color(rgba(0xffffff18))
             .shadow_lg()

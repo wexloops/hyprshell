@@ -86,175 +86,146 @@
 use alacritty_terminal::term::TermMode;
 use gpui::Keystroke;
 
-/// Convert a GPUI keystroke to terminal escape sequence bytes.
+/// Convert a GPUI keystroke to the bytes a terminal application expects.
 ///
-/// This function translates GPUI keyboard events into the appropriate byte sequences
-/// expected by terminal applications. It handles special keys, control characters,
-/// and application cursor mode.
-///
-/// # Arguments
-///
-/// * `keystroke` - The GPUI keystroke to convert
-/// * `mode` - The current terminal mode (affects arrow key sequences)
-///
-/// # Returns
-///
-/// An optional vector of bytes representing the terminal escape sequence.
-/// Returns `None` if the keystroke should not produce any output.
-///
-/// # Examples
-///
-/// ```
-/// use gpui::Keystroke;
-/// use alacritty_terminal::term::TermMode;
-/// use gpui_terminal::input::keystroke_to_bytes;
-///
-/// let keystroke = Keystroke::parse("enter").unwrap();
-/// let bytes = keystroke_to_bytes(&keystroke, TermMode::empty());
-/// assert_eq!(bytes, Some(b"\r".to_vec()));
-/// ```
+/// Follows xterm: named keys carry their modifiers as `CSI 1;m X` / `CSI n;m ~`, where
+/// `m = 1 + shift + 2*alt + 4*ctrl`; Alt prefixes ESC; Ctrl maps letters to C0 codes.
+/// Returns `None` for keystrokes that produce no input (bare modifiers and the like).
 pub fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
-    // Handle special keys first
-    match keystroke.key.as_str() {
-        // Basic control characters
-        "space" => {
-            if keystroke.modifiers.control {
-                return Some(b"\x00".to_vec()); // Ctrl+Space = NUL
-            }
-            return Some(b" ".to_vec());
+    let m = &keystroke.modifiers;
+    let key = keystroke.key.as_str();
+    let mods = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.control as u8;
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let esc_if_alt = |mut bytes: Vec<u8>| {
+        if m.alt {
+            bytes.insert(0, 0x1b);
         }
-        "enter" => return Some(b"\r".to_vec()),
-        "escape" => return Some(b"\x1b".to_vec()),
-        "backspace" => return Some(b"\x7f".to_vec()),
-        "tab" => {
-            // Shift+Tab sends a different sequence
-            if keystroke.modifiers.shift {
-                return Some(b"\x1b[Z".to_vec());
-            }
-            return Some(b"\t".to_vec());
-        }
+        bytes
+    };
 
-        // Arrow keys - check APP_CURSOR mode
-        "up" => {
-            if mode.contains(TermMode::APP_CURSOR) {
-                return Some(b"\x1bOA".to_vec());
-            }
-            return Some(b"\x1b[A".to_vec());
-        }
-        "down" => {
-            if mode.contains(TermMode::APP_CURSOR) {
-                return Some(b"\x1bOB".to_vec());
-            }
-            return Some(b"\x1b[B".to_vec());
-        }
-        "right" => {
-            if mode.contains(TermMode::APP_CURSOR) {
-                return Some(b"\x1bOC".to_vec());
-            }
-            return Some(b"\x1b[C".to_vec());
-        }
-        "left" => {
-            if mode.contains(TermMode::APP_CURSOR) {
-                return Some(b"\x1bOD".to_vec());
-            }
-            return Some(b"\x1b[D".to_vec());
-        }
+    // Arrows, Home, End: a final letter, SS3 in application cursor mode, CSI 1;m with modifiers.
+    let letter = match key {
+        "up" => Some('A'),
+        "down" => Some('B'),
+        "right" => Some('C'),
+        "left" => Some('D'),
+        "home" => Some('H'),
+        "end" => Some('F'),
+        _ => None,
+    };
+    if let Some(c) = letter {
+        return Some(if mods > 1 {
+            format!("\x1b[1;{mods}{c}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{c}").into_bytes()
+        } else {
+            format!("\x1b[{c}").into_bytes()
+        });
+    }
 
-        // Navigation keys
-        "home" => return Some(b"\x1b[H".to_vec()),
-        "end" => return Some(b"\x1b[F".to_vec()),
-        "pageup" => return Some(b"\x1b[5~".to_vec()),
-        "pagedown" => return Some(b"\x1b[6~".to_vec()),
-        "insert" => return Some(b"\x1b[2~".to_vec()),
-        "delete" => return Some(b"\x1b[3~".to_vec()),
+    // Keys sent as CSI n ~.
+    let tilde = match key {
+        "insert" => Some(2),
+        "delete" => Some(3),
+        "pageup" => Some(5),
+        "pagedown" => Some(6),
+        "f5" => Some(15),
+        "f6" => Some(17),
+        "f7" => Some(18),
+        "f8" => Some(19),
+        "f9" => Some(20),
+        "f10" => Some(21),
+        "f11" => Some(23),
+        "f12" => Some(24),
+        _ => None,
+    };
+    if let Some(n) = tilde {
+        return Some(if mods > 1 { format!("\x1b[{n};{mods}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() });
+    }
 
-        // Function keys
-        "f1" => return Some(b"\x1bOP".to_vec()),
-        "f2" => return Some(b"\x1bOQ".to_vec()),
-        "f3" => return Some(b"\x1bOR".to_vec()),
-        "f4" => return Some(b"\x1bOS".to_vec()),
-        "f5" => return Some(b"\x1b[15~".to_vec()),
-        "f6" => return Some(b"\x1b[17~".to_vec()),
-        "f7" => return Some(b"\x1b[18~".to_vec()),
-        "f8" => return Some(b"\x1b[19~".to_vec()),
-        "f9" => return Some(b"\x1b[20~".to_vec()),
-        "f10" => return Some(b"\x1b[21~".to_vec()),
-        "f11" => return Some(b"\x1b[23~".to_vec()),
-        "f12" => return Some(b"\x1b[24~".to_vec()),
+    // F1 to F4.
+    let pf = match key {
+        "f1" => Some('P'),
+        "f2" => Some('Q'),
+        "f3" => Some('R'),
+        "f4" => Some('S'),
+        _ => None,
+    };
+    if let Some(c) = pf {
+        return Some(if mods > 1 { format!("\x1b[1;{mods}{c}").into_bytes() } else { format!("\x1bO{c}").into_bytes() });
+    }
 
+    match key {
+        "enter" => {
+            // Shift+Enter and Alt+Enter: a newline inside the line being edited (ESC CR), the
+            // form Claude Code and most editors read. Ctrl+Enter: line feed.
+            return Some(if m.shift || m.alt {
+                b"\x1b\r".to_vec()
+            } else if m.control {
+                b"\n".to_vec()
+            } else {
+                b"\r".to_vec()
+            });
+        }
+        "escape" => return Some(esc_if_alt(b"\x1b".to_vec())),
+        // Ctrl+Backspace deletes a word (Ctrl+W), Alt+Backspace sends ESC DEL.
+        "backspace" => return Some(esc_if_alt(if m.control { b"\x17".to_vec() } else { b"\x7f".to_vec() })),
+        "tab" => return Some(if m.shift { b"\x1b[Z".to_vec() } else { esc_if_alt(b"\t".to_vec()) }),
+        "space" => return Some(esc_if_alt(if m.control { vec![0] } else { b" ".to_vec() })),
         _ => {}
     }
 
-    // Handle Ctrl+key combinations
-    if keystroke.modifiers.control {
-        let key = keystroke.key.as_str();
-
-        // Ctrl+A through Ctrl+Z map to 0x01 through 0x1a
-        if key.len() == 1 {
-            let ch = key.chars().next().unwrap();
-            if ch.is_ascii_alphabetic() {
-                // Convert to uppercase and then to control character
-                let upper = ch.to_ascii_uppercase();
-                let ctrl_char = (upper as u8) - b'@';
-                return Some(vec![ctrl_char]);
-            }
-
-            // Special Ctrl combinations
-            match ch {
-                '[' => return Some(b"\x1b".to_vec()),  // Ctrl+[
-                '\\' => return Some(b"\x1c".to_vec()), // Ctrl+\
-                ']' => return Some(b"\x1d".to_vec()),  // Ctrl+]
-                '^' => return Some(b"\x1e".to_vec()),  // Ctrl+^
-                '_' => return Some(b"\x1f".to_vec()),  // Ctrl+_
-                '?' => return Some(b"\x7f".to_vec()),  // Ctrl+?
-                _ => {}
-            }
+    // AltGr arrives as Ctrl+Alt with a typed character: it is text.
+    if m.control && m.alt {
+        if let Some(text) = keystroke.key_char.as_ref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
+            return Some(text.as_bytes().to_vec());
         }
     }
 
-    // Handle Alt+key combinations
-    if keystroke.modifiers.alt {
-        let key = keystroke.key.as_str();
-        if key.len() == 1 {
-            // Alt+key sends ESC followed by the key
-            let ch = key.chars().next().unwrap();
-            if ch.is_ascii() {
-                let mut bytes = vec![b'\x1b'];
-                bytes.push(ch as u8);
-                return Some(bytes);
-            }
-        }
-    }
-
-    // Handle regular printable characters
-    // Use key_char if available (contains the actual typed character with modifiers like Shift)
-    if let Some(key_char) = &keystroke.key_char
-        && !keystroke.modifiers.control
-        && !keystroke.modifiers.alt
-    {
-        return Some(key_char.as_bytes().to_vec());
-    }
-
-    // Fallback to key for single characters
-    let key = keystroke.key.as_str();
-    if key.len() == 1 {
-        let ch = key.chars().next().unwrap();
-        if ch.is_ascii() && !keystroke.modifiers.control {
-            // Handle shift modifier for uppercase
-            let ch = if keystroke.modifiers.shift {
-                ch.to_ascii_uppercase()
-            } else {
-                ch
+    if m.control {
+        let mut chars = key.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            let code = match ch {
+                'a'..='z' => Some(ch as u8 - b'a' + 1),
+                'A'..='Z' => Some(ch as u8 - b'A' + 1),
+                '@' | '2' => Some(0x00),
+                '[' | '3' => Some(0x1b),
+                '\\' | '4' => Some(0x1c),
+                ']' | '5' => Some(0x1d),
+                '^' | '6' => Some(0x1e),
+                '_' | '/' | '7' | '-' => Some(0x1f),
+                '?' | '8' => Some(0x7f),
+                _ => None,
             };
-            return Some(vec![ch as u8]);
+            if let Some(code) = code {
+                return Some(esc_if_alt(vec![code]));
+            }
         }
-        // For non-ASCII characters, encode as UTF-8
-        if !keystroke.modifiers.control && !keystroke.modifiers.alt {
-            return Some(key.as_bytes().to_vec());
-        }
+        return None;
     }
 
-    // If we get here, the keystroke doesn't produce any output
+    if m.alt {
+        // Alt+key: ESC then the character as typed (Alt+Shift+f gives ESC F).
+        let typed = keystroke.key_char.as_deref().filter(|t| !t.is_empty());
+        let text = match typed {
+            Some(t) => t.to_string(),
+            None if key.chars().count() == 1 => {
+                if m.shift { key.to_uppercase() } else { key.to_string() }
+            }
+            None => return None,
+        };
+        let mut bytes = vec![0x1b];
+        bytes.extend_from_slice(text.as_bytes());
+        return Some(bytes);
+    }
+
+    // Plain text: what the keyboard layout produced.
+    if let Some(text) = keystroke.key_char.as_ref().filter(|t| !t.is_empty()) {
+        return Some(text.as_bytes().to_vec());
+    }
+    if key.chars().count() == 1 {
+        return Some(if m.shift { key.to_uppercase().into_bytes() } else { key.as_bytes().to_vec() });
+    }
     None
 }
 
@@ -428,5 +399,52 @@ mod tests {
 
         let space = Keystroke::parse("space").unwrap();
         assert_eq!(keystroke_to_bytes(&space, mode), Some(b" ".to_vec()));
+    }
+
+    #[test]
+    fn test_modified_arrows() {
+        let mode = TermMode::empty();
+        let k = |s: &str| keystroke_to_bytes(&Keystroke::parse(s).unwrap(), mode).unwrap();
+        assert_eq!(k("ctrl-left"), b"\x1b[1;5D".to_vec());
+        assert_eq!(k("ctrl-right"), b"\x1b[1;5C".to_vec());
+        assert_eq!(k("shift-up"), b"\x1b[1;2A".to_vec());
+        assert_eq!(k("ctrl-shift-end"), b"\x1b[1;6F".to_vec());
+        assert_eq!(k("ctrl-delete"), b"\x1b[3;5~".to_vec());
+        assert_eq!(k("shift-f5"), b"\x1b[15;2~".to_vec());
+        assert_eq!(k("ctrl-f1"), b"\x1b[1;5P".to_vec());
+        // Modifiers win over application cursor mode.
+        let app = keystroke_to_bytes(&Keystroke::parse("ctrl-left").unwrap(), TermMode::APP_CURSOR).unwrap();
+        assert_eq!(app, b"\x1b[1;5D".to_vec());
+        let home = keystroke_to_bytes(&Keystroke::parse("home").unwrap(), TermMode::APP_CURSOR).unwrap();
+        assert_eq!(home, b"\x1bOH".to_vec());
+    }
+
+    #[test]
+    fn test_enter_and_backspace_variants() {
+        let mode = TermMode::empty();
+        let k = |s: &str| keystroke_to_bytes(&Keystroke::parse(s).unwrap(), mode).unwrap();
+        assert_eq!(k("shift-enter"), b"\x1b\r".to_vec());
+        assert_eq!(k("alt-enter"), b"\x1b\r".to_vec());
+        assert_eq!(k("ctrl-enter"), b"\n".to_vec());
+        assert_eq!(k("ctrl-backspace"), b"\x17".to_vec());
+        assert_eq!(k("alt-backspace"), b"\x1b\x7f".to_vec());
+    }
+
+    #[test]
+    fn test_ctrl_punctuation_and_alt_ctrl() {
+        let mode = TermMode::empty();
+        let k = |s: &str| keystroke_to_bytes(&Keystroke::parse(s).unwrap(), mode);
+        assert_eq!(k("ctrl-["), Some(vec![0x1b]));
+        assert_eq!(k("ctrl-/"), Some(vec![0x1f]));
+        assert_eq!(k("ctrl-alt-c"), Some(vec![0x1b, 0x03]));
+        // No printable output for an unmapped Ctrl chord.
+        assert_eq!(k("ctrl-."), None);
+    }
+
+    #[test]
+    fn test_altgr_is_text() {
+        let mut ks = Keystroke::parse("ctrl-alt-q").unwrap();
+        ks.key_char = Some("@".into());
+        assert_eq!(keystroke_to_bytes(&ks, TermMode::empty()), Some(b"@".to_vec()));
     }
 }

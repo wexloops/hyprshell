@@ -1,7 +1,7 @@
 //! The day panel on the left of the dock: local weather, a turning headline, what's due.
 
 use crate::day::{self, Day};
-use crate::shell::{ACCENT, DIM, INK, Shell, TILE_BG};
+use crate::shell::{ACCENT, DIM, INK, Shell};
 use chrono::Local;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -94,9 +94,9 @@ impl Shell {
             .px(px(6.0))
             .h(px(56.0))
             .rounded(px(18.0))
-            .bg(rgb(TILE_BG))
+            .child(crate::glass::pane(17.0, crate::glass::Pane::Dock))
             .border_1()
-            .border_color(rgba(0xffffff10))
+            .border_color(rgba(0xffffff18))
             .child(gear)
             .child(bin)
             .into_any_element()
@@ -156,9 +156,9 @@ impl Shell {
             .px(px(14.0))
             .gap(px(14.0))
             .rounded(px(18.0))
-            .bg(rgb(TILE_BG))
+            .child(crate::glass::pane(17.0, crate::glass::Pane::Dock))
             .border_1()
-            .border_color(rgba(0xffffff10));
+            .border_color(rgba(0xffffff18));
         let mut left = room - 28.0;
 
         // Weather
@@ -301,6 +301,31 @@ fn project_name(s: &str) -> String {
         .join(" ")
 }
 
+/// The moon, drawn as thin slices of what is left of a disc once a second disc covers part of it:
+/// on glass there is no solid color to cover it with.
+fn crescent() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |b, _, window, _| {
+            let half = |r: f32, dy: f32| (r * r - dy * dy).max(0.0).sqrt();
+            for i in 0..32 {
+                let y = i as f32 * 0.5 + 0.25;
+                let (a, c) = (half(8.0, y - 8.0), half(7.5, y - 4.5));
+                let left = 8.0 - a;
+                let right = if c > 0.0 { (8.0 + a).min(12.5 - c) } else { 8.0 + a };
+                if right > left {
+                    let slice = Bounds { origin: point(b.origin.x + px(left), b.origin.y + px(i as f32 * 0.5)), size: size(px(right - left), px(0.5)) };
+                    window.paint_quad(fill(slice, rgb(0xdfe3ea)));
+                }
+            }
+        },
+    )
+    .absolute()
+    .left(px(5.0))
+    .top(px(4.0))
+    .size(px(16.0))
+}
+
 /// A tiny sky: sun, moon, cloud, rain or snow, drawn from blocks.
 fn sky_glyph(w: Option<&day::Weather>) -> AnyElement {
     let (code, is_day) = w.map(|w| (w.code, w.is_day)).unwrap_or((3, true));
@@ -311,8 +336,7 @@ fn sky_glyph(w: Option<&day::Weather>) -> AnyElement {
         if is_day {
             d.child(div().absolute().left(px(5.0)).top(px(4.0)).size(px(16.0)).rounded(px(8.0)).bg(sun))
         } else {
-            d.child(div().absolute().left(px(5.0)).top(px(4.0)).size(px(16.0)).rounded(px(8.0)).bg(rgb(0xdfe3ea)))
-                .child(div().absolute().left(px(10.0)).top(px(1.0)).size(px(15.0)).rounded(px(8.0)).bg(rgb(TILE_BG)))
+            d.child(crescent())
         }
     };
     let puff = |d: Div, op: f32| {

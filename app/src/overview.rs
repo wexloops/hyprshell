@@ -14,7 +14,7 @@
 use crate::agents::{self, State};
 use crate::capture::{self, Capture};
 use crate::layout::{Rect, TileId};
-use crate::shell::{ACCENT, DIM, INK, Kind, SURFACE_2, Shell, TILE_BG};
+use crate::shell::{ACCENT, DIM, INK, Kind, Shell, TILE_BG};
 use crate::topbar::TOP_H;
 use crate::widgets::{AMBER, FAINT, agent_name, hash, invader, short_name, sprite_canvas};
 use crate::winmgr::{self, Hwnd};
@@ -79,7 +79,10 @@ pub struct Overview {
     hot: Option<Hwnd>,
     last_tick: Instant,
     last_watch: Instant,
-    vp: (f32, f32),
+    pub(crate) vp: (f32, f32),
+    /// Counts space changes; a picture taken in passing is for one visit.
+    visit: u64,
+    shot: Option<(u64, u64)>,
     /// Live pictures received per window since the overview opened (shown by the test run).
     frames: HashMap<Hwnd, u32>,
     /// When the camera landed back on the desktop (test runs report how soon the real
@@ -108,6 +111,8 @@ impl Default for Overview {
             last_tick: Instant::now(),
             last_watch: Instant::now(),
             vp: (1600.0, 900.0),
+            visit: 0,
+            shot: None,
             frames: HashMap::new(),
             closed_at: None,
         }
@@ -204,7 +209,7 @@ struct Card {
     icon: Option<String>,
     /// An app in a tile: the picture sits inside the tile's frame, under its bar.
     framed: bool,
-    note: Option<&'static str>,
+    note: Option<SharedString>,
 }
 
 struct AgentNode {
@@ -320,6 +325,7 @@ impl Shell {
     /// Start the capture thread and its device shortly after launch, off the UI thread, so
     /// the first overview opens as fast as every later one.
     pub(crate) fn overview_warm(&mut self, cx: &mut Context<Self>) {
+        self.ov_remember(cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1200)).await;
             this.update(cx, |s, _| {
@@ -375,9 +381,21 @@ impl Shell {
         if self.ov.cap.is_none() {
             self.ov.cap = Some(Capture::start());
         }
-        // One picture of the shell itself, cut up per tile: terminals and widgets have no
-        // window of their own to capture.
-        let (vw, vh) = self.ov.vp;
+        if self.ov_snapshot() {
+            self.ov.pending = Some((self.ov.seq, Instant::now()));
+        } else {
+            self.ov_begin(window);
+        }
+        // Then the app windows; their pictures land while the camera is already moving
+        // (or are still there from the last visit).
+        self.ov_watch(true);
+        cx.notify();
+    }
+
+    /// Take one picture of the shell itself, cut up per tile: terminals and widgets have no window
+    /// of their own to capture. False when there is nothing to take.
+    fn ov_snapshot(&mut self) -> bool {
+        let (vw, vh): (f32, f32) = self.ov.vp;
         let crops: Vec<(u64, [f32; 4])> = self
             .layout
             .rects
@@ -386,18 +404,42 @@ impl Shell {
             .filter(|(id, _)| !matches!(self.tiles.get(id).map(|t| &t.kind), Some(Kind::Window { .. }) | None))
             .filter_map(|(id, _)| self.disp.get(id).map(|r| (*id, [r.x / vw, r.y / vh, r.w / vw, r.h / vh])))
             .collect();
+        let (Some(h), Some(cap), false) = (self.hwnd, &self.ov.cap, crops.is_empty()) else { return false };
         self.ov.seq += 1;
-        match (self.hwnd, &self.ov.cap) {
-            (Some(h), Some(cap)) if !crops.is_empty() => {
-                cap.send(capture::Req::Snapshot { hwnd: h, seq: self.ov.seq, crops, max: 1280 });
-                self.ov.pending = Some((self.ov.seq, Instant::now()));
+        cap.send(capture::Req::Snapshot { hwnd: h, seq: self.ov.seq, crops, max: 1280 });
+        true
+    }
+
+    /// While this space is up, keep a fairly fresh picture of it, so the overview can show its
+    /// tiles later from another space. Ends when the space changes.
+    pub(crate) fn ov_remember(&mut self, cx: &mut Context<Self>) {
+        self.ov.visit += 1;
+        let visit = self.ov.visit;
+        cx.spawn(async move |this, cx| {
+            // The first one once the tiles have settled.
+            let mut wait = Duration::from_millis(900);
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = Duration::from_secs(20);
+                let here = this.update(cx, |s, cx| {
+                    if s.ov.visit != visit {
+                        return false;
+                    }
+                    // With something drawn over the tiles, or nobody using spaces, skip a turn.
+                    let clear = !s.ov.active() && !s.overlay_open() && !s.desktop_mode;
+                    if clear && s.stowed.iter().any(|x| !x.ids().is_empty()) && s.ov_snapshot() {
+                        s.ov.shot = Some((s.ov.seq, visit));
+                        // The capture takes the next frame, so there has to be one.
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(here, Ok(true)) {
+                    break;
+                }
             }
-            _ => self.ov_begin(window),
-        }
-        // Then the app windows; their pictures land while the camera is already moving
-        // (or are still there from the last visit).
-        self.ov_watch(true);
-        cx.notify();
+        })
+        .detach();
     }
 
     /// Start the camera move (the pictures are in, or we stopped waiting for them).
@@ -494,15 +536,7 @@ impl Shell {
         if !self.tiles.contains_key(&id) {
             return;
         }
-        if self.minimized.contains(&id) {
-            self.restore(id, window, cx);
-            return;
-        }
-        if self.zoom != Some(id) {
-            self.zoom = None;
-        }
-        self.set_focus(id, window, cx);
-        self.flash(id);
+        self.reveal(id, window, cx);
     }
 
     // ---------------------------------------------------------------- pictures
@@ -550,6 +584,8 @@ impl Shell {
     pub(crate) fn overview_poll(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
         let mut got: Vec<capture::Out> = Vec::new();
+        let vp = window.viewport_size();
+        self.ov.vp = (vp.width.into(), vp.height.into());
         if let Some(cap) = &self.ov.cap {
             got.extend(cap.rx.try_iter());
         }
@@ -573,11 +609,13 @@ impl Shell {
                 }
                 capture::Out::Snapshot { seq, pieces } => {
                     let wanted = self.ov.pending.is_some_and(|(s, _)| s == seq);
-                    if wanted {
+                    // One taken in passing counts only if its space is still the one showing.
+                    let kept = self.ov.shot.take_if(|(s, _)| *s == seq).is_some_and(|(_, v)| v == self.ov.visit);
+                    if wanted || kept {
                         for (id, px) in pieces {
                             put(&mut self.ov, Node::Tile(id), px, window);
                         }
-                        begin = true;
+                        begin |= wanted;
                     }
                 }
             }
@@ -670,17 +708,19 @@ impl Shell {
             aspect: f32,
             title: SharedString,
             icon: Option<String>,
-            note: Option<&'static str>,
+            note: Option<SharedString>,
         }
         let mut back: Vec<BackItem> = Vec::new();
-        for id in &self.minimized {
+        let stowed = self.stowed.iter().enumerate().flat_map(|(n, s)| s.ids().into_iter().map(move |id| (id, format!("Space {}", n + 1))));
+        for (id, note) in self.minimized.iter().map(|id| (*id, "Minimized".to_string())).chain(stowed) {
+            let id = &id;
             let Some(t) = self.tiles.get(id) else { continue };
             let (thumb, icon) = match &t.kind {
                 Kind::Window { hwnd, icon_key, .. } => (Node::Win(*hwnd), Some(icon_key.clone())),
                 _ => (Node::Tile(*id), None),
             };
             let aspect = self.ov.thumbs.get(&thumb).map(|t| t.w as f32 / t.h.max(1) as f32).unwrap_or(16.0 / 9.0);
-            back.push(BackItem { node: Node::Tile(*id), thumb, aspect, title: t.title.clone(), icon, note: Some("Minimized") });
+            back.push(BackItem { node: Node::Tile(*id), thumb, aspect, title: t.title.clone(), icon, note: Some(note.into()) });
         }
         for w in &self.windows {
             if Some(w.hwnd) == self.hwnd || self.managed_tile(w.hwnd).is_some() {
@@ -694,7 +734,7 @@ impl Shell {
                     if ww > 40 && wh > 40 && !winmgr::is_minimized(w.hwnd) { ww as f32 / wh as f32 } else { 16.0 / 9.0 }
                 }
             };
-            let note = winmgr::is_minimized(w.hwnd).then_some("Minimized");
+            let note = winmgr::is_minimized(w.hwnd).then(|| "Minimized".into());
             back.push(BackItem { node, thumb: node, aspect, title: w.title.clone().into(), icon: Some(w.icon_key.clone()), note });
         }
         back.truncate(36);
@@ -999,7 +1039,8 @@ impl Shell {
             .top_0()
             .left_0()
             .size_full()
-            .bg(rgb(0x000000))
+            .child(crate::glass::backdrop())
+            .child(div().absolute().top_0().left_0().size_full().bg(hsla(0.0, 0.0, 0.0, 0.45 * e)))
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1137,7 +1178,7 @@ impl Shell {
             let has_icon = icon.is_some();
             let text_w = chip_w - 16.0 - if has_icon { 20.0 } else { 0.0 };
             let name = clip_chars(&c.title, text_w, 6.6);
-            let note = c.note.filter(|_| text_w > 150.0 && !name.is_empty());
+            let note = c.note.clone().filter(|_| text_w > 150.0 && !name.is_empty());
             let chip = (e > 0.02 && chip_w > 34.0).then(|| {
                 div()
                     .absolute()
@@ -1214,7 +1255,7 @@ impl Shell {
             let a = (ar.x + ar.w / 2.0, ar.y);
             let inset = (cr.w * 0.5).min(18.0);
             let bx = if sc.cards[ed.card].layer == Layer::Plane {
-                a.0.clamp(cr.x + inset, cr.x + cr.w - inset)
+                a.0.max(cr.x + inset).min((cr.x + cr.w - inset).max(cr.x + inset))
             } else {
                 cr.x + cr.w / 2.0
             };
@@ -1285,7 +1326,7 @@ impl Shell {
                     .h(px(r.h.round()))
                     .px(px(10.0))
                     .rounded(px(16.0))
-                    .bg(rgb(if is_hover { SURFACE_2 } else { TILE_BG }))
+                    .child(crate::glass::pane(15.0, if is_hover { crate::glass::Pane::Tile } else { crate::glass::Pane::Menu }))
                     .border_1()
                     .border_color(if is_hover || is_sel { color } else if lit_agents[i] { color.opacity(0.6) } else { rgba(0xffffff16).into() })
                     .opacity(e * if dim { 0.45 } else { 1.0 })
@@ -1377,12 +1418,18 @@ impl Shell {
                 .child(div().text_size(px(12.0)).text_color(rgb(DIM)).whitespace_nowrap().child(if vw > 1100.0 || sc.agents.is_empty() { hint } else { "Click to go there  \u{00b7}  Esc to return" })),
         );
         // Nothing shows through the menu bar when the view is tilted up.
-        root = root.child(div().absolute().top_0().left_0().w(px(vw)).h(px(TOP_H)).bg(rgb(0x000000)));
+        root = root.child(div().absolute().top_0().left_0().w(px(vw)).h(px(TOP_H)).overflow_hidden().child(crate::glass::backdrop()).child(div().absolute().top_0().left_0().size_full().bg(hsla(0.0, 0.0, 0.0, 0.45 * e))));
         let _ = vh;
         root.into_any_element()
     }
 
     // ---------------------------------------------------------------- tests
+
+    /// Turn the view, as dragging does.
+    pub(crate) fn ov_look(&mut self, yaw: f32, pitch: f32) {
+        self.ov.yaw = yaw.clamp(-MAX_YAW, MAX_YAW);
+        self.ov.pitch = pitch.clamp(-MAX_PITCH, MAX_PITCH);
+    }
 
     /// `--overview-test`: open the overview a few seconds in; `--ov-orbit` turns the view,
     /// `--ov-go` then picks the first terminal and returns to the desktop.

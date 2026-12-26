@@ -116,6 +116,15 @@ pub struct Config {
     /// Optional schedule file (see README) for the day panel's due dates.
     #[serde(default)]
     pub schedule_file: Option<String>,
+    /// What's behind the tiles: "aurora", "ember", "tide", "graphite", "picture" or "black".
+    #[serde(default = "default_backdrop")]
+    pub backdrop: String,
+    /// The file for the "picture" backdrop.
+    #[serde(default)]
+    pub picture: Option<String>,
+    /// How much of it comes through: "clear", "frosted", "dense" or "off".
+    #[serde(default = "default_glass")]
+    pub glass: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -127,6 +136,14 @@ pub struct Place {
 
 fn default_feed() -> String {
     "https://feeds.bbci.co.uk/news/world/rss.xml".into()
+}
+
+fn default_backdrop() -> String {
+    "aurora".into()
+}
+
+fn default_glass() -> String {
+    "frosted".into()
 }
 
 fn yes() -> bool {
@@ -188,6 +205,9 @@ impl Default for Config {
             weather: None,
             news_feed: default_feed(),
             schedule_file: None,
+            backdrop: default_backdrop(),
+            picture: None,
+            glass: default_glass(),
         }
     }
 }

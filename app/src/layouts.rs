@@ -193,6 +193,7 @@ impl Shell {
             // A hand-edited file can't hand the layout engine a broken shape.
             t.aspect = s.aspect.filter(|a| a.is_finite() && *a > 0.05 && *a < 20.0);
         }
+        self.unstow(id);
         taken.push(id);
         Some(id)
     }
@@ -226,7 +227,8 @@ impl Shell {
         }
         // Everything else waits in the dock.
         for id in before {
-            if !taken.contains(&id) && !self.minimized.contains(&id) {
+            // Tiles on other spaces stay there.
+            if !taken.contains(&id) && !self.minimized.contains(&id) && self.space_of(id).is_none() {
                 self.minimized.push(id);
             }
         }

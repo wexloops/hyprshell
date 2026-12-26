@@ -66,6 +66,7 @@
 //!             line_height_multiplier: 1.2,
 //!             padding: Edges::all(px(8.0)),
 //!             colors: ColorPalette::default(),
+//!             clear_background: false,
 //!         };
 //!
 //!         // 5. Create resize callback to sync PTY dimensions
@@ -169,6 +170,7 @@
 //!
 //!     // Color scheme
 //!     colors: ColorPalette::default(),
+//!     clear_background: false,
 //! };
 //! ```
 //!

@@ -12,11 +12,21 @@ pub fn hwnd(window: &Window) -> Option<isize> {
 
 #[cfg(windows)]
 pub fn show(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, SetForegroundWindow, ShowWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow};
     unsafe {
-        ShowWindow(hwnd as _, SW_SHOW);
+        // SW_SHOW leaves a minimized window minimized.
+        ShowWindow(hwnd as _, if IsIconic(hwnd as _) != 0 { SW_RESTORE } else { SW_SHOW });
         SetForegroundWindow(hwnd as _);
     }
+}
+
+#[cfg(windows)]
+pub fn is_minimized(hwnd: isize) -> bool {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd as _) != 0 }
+}
+#[cfg(not(windows))]
+pub fn is_minimized(_: isize) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -70,7 +80,13 @@ unsafe extern "system" fn subclass_proc(
     _data: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::Shell::DefSubclassProc;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, HWND_TOP, SWP_NOZORDER, WINDOWPOS, WM_WINDOWPOSCHANGING};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BOTTOM, HWND_TOP, SC_MINIMIZE, SWP_NOZORDER, WINDOWPOS, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+    };
+    // Win+M, Win+D and "minimize all" ask every window to minimize; the desktop stays put.
+    if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MINIMIZE as usize {
+        return 0;
+    }
     if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
         let layer = LAYER.load(Ordering::Relaxed);
         if layer != -1 {
@@ -343,4 +359,47 @@ mod tests {
         // Removing what isn't there is fine.
         assert!(set_autostart(&name, None));
     }
+}
+
+/// Write a file only this user, administrators and the system can open. Files in %LOCALAPPDATA%
+/// inherit the folder's permissions, and other programs (sandboxes, for one) add readers there;
+/// a control token must not be readable that way.
+#[cfg(windows)]
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_READ};
+    let last = std::io::Error::last_os_error;
+    // The permissions apply when the file is created, so an old one has to go first.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // Protected (nothing inherited): full access for the system, administrators and the owner.
+    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)\0".encode_utf16().collect();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut file = unsafe {
+        let mut sd = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
+            return Err(last());
+        }
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+        let h = CreateFileW(wide.as_ptr(), FILE_GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut());
+        let err = last();
+        LocalFree(sd as _);
+        if h == INVALID_HANDLE_VALUE {
+            return Err(err);
+        }
+        std::fs::File::from_raw_handle(h as _)
+    };
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(not(windows))]
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)
 }

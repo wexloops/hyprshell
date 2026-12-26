@@ -47,6 +47,7 @@
 //! terminal.read(cx).focus_handle().focus(window);
 //! ```
 
+use alacritty_terminal::grid::Scroll;
 use crate::colors::ColorPalette;
 use crate::event::{GpuiEventProxy, TerminalEvent};
 use crate::input::keystroke_to_bytes;
@@ -94,6 +95,7 @@ use std::thread;
 ///         .background(0x1a, 0x1a, 0x1a)
 ///         .foreground(0xe0, 0xe0, 0xe0)
 ///         .build(),
+///     clear_background: false,
 /// };
 /// ```
 ///
@@ -137,6 +139,10 @@ pub struct TerminalConfig {
     /// Color palette for terminal colors (16 ANSI colors, 256 extended colors,
     /// foreground, background, and cursor colors)
     pub colors: ColorPalette,
+
+    /// Leave the default background unpainted, so whatever is behind the terminal shows.
+    /// Colors a program sets itself are still drawn.
+    pub clear_background: bool,
 }
 
 impl Default for TerminalConfig {
@@ -150,6 +156,7 @@ impl Default for TerminalConfig {
             line_height_multiplier: 1.2,
             padding: Edges::all(px(0.0)),
             colors: ColorPalette::default(),
+            clear_background: false,
         }
     }
 }
@@ -248,7 +255,7 @@ pub type KeyHandler = Box<dyn Fn(&KeyDownEvent) -> bool + Send + Sync>;
 ///     // Option 3: Notify the user via system notification
 /// });
 /// ```
-pub type BellCallback = Box<dyn Fn(&mut Window, &mut Context<TerminalView>)>;
+pub type BellCallback = Box<dyn Fn(&mut Context<TerminalView>)>;
 
 /// Callback for terminal title changes.
 ///
@@ -270,7 +277,7 @@ pub type BellCallback = Box<dyn Fn(&mut Window, &mut Context<TerminalView>)>;
 ///     println!("Terminal title changed to: {}", title);
 /// });
 /// ```
-pub type TitleCallback = Box<dyn Fn(&mut Window, &mut Context<TerminalView>, &str)>;
+pub type TitleCallback = Box<dyn Fn(&mut Context<TerminalView>, &str)>;
 
 /// Callback for clipboard store requests.
 ///
@@ -295,7 +302,7 @@ pub type TitleCallback = Box<dyn Fn(&mut Window, &mut Context<TerminalView>, &st
 ///     }
 /// });
 /// ```
-pub type ClipboardStoreCallback = Box<dyn Fn(&mut Window, &mut Context<TerminalView>, &str)>;
+pub type ClipboardStoreCallback = Box<dyn Fn(&mut Context<TerminalView>, &str)>;
 
 /// Callback for terminal exit events.
 ///
@@ -321,7 +328,7 @@ pub type ClipboardStoreCallback = Box<dyn Fn(&mut Window, &mut Context<TerminalV
 ///     // show_notification("Terminal exited");
 /// });
 /// ```
-pub type ExitCallback = Box<dyn Fn(&mut Window, &mut Context<TerminalView>)>;
+pub type ExitCallback = Box<dyn Fn(&mut Context<TerminalView>)>;
 
 /// The main terminal view component for GPUI applications.
 ///
@@ -421,6 +428,28 @@ pub struct TerminalView {
 
     /// True while the left button is held after starting a selection
     selecting: bool,
+
+    /// Button whose press was reported to the application (mouse reporting), awaiting release
+    reported_button: Option<MouseButton>,
+
+    /// Last cell reported for mouse motion, to report each cell once
+    reported_cell: Option<(usize, usize)>,
+
+    /// Focus state last told to the application (focus in/out reporting)
+    told_focus: Option<bool>,
+
+    /// A grid size seen while painting that has not been applied yet, and since when. Sizes
+    /// settle before the PTY hears about them, so an animated tile sends one resize, not twenty.
+    pending_size: std::rc::Rc<std::cell::Cell<Option<(usize, usize, std::time::Instant)>>>,
+
+    /// Ask the running program for a full redraw at the first sizing (see `redraw_once_sized`).
+    nudge: std::rc::Rc<std::cell::Cell<bool>>,
+
+    /// Focus and blur subscriptions are in place.
+    focus_watched: bool,
+
+    /// False until the first paint has sized the grid (that one is applied at once).
+    sized: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl TerminalView {
@@ -475,7 +504,8 @@ impl TerminalView {
         let mute = event_proxy.mute.clone();
 
         // Create terminal state
-        let state = TerminalState::new(config.cols, config.rows, event_proxy);
+        *event_proxy.query_colors.lock() = Some(config.colors.clone());
+        let state = TerminalState::with_scrollback(config.cols, config.rows, config.scrollback, event_proxy);
 
         // Create renderer with font settings and color palette
         let renderer = TerminalRenderer::new(
@@ -484,6 +514,7 @@ impl TerminalView {
             config.line_height_multiplier,
             config.colors.clone(),
         );
+        let renderer = TerminalRenderer { clear: config.clear_background, ..renderer };
 
         // Create focus handle
         let focus_handle = cx.focus_handle();
@@ -491,7 +522,8 @@ impl TerminalView {
         // Create async channel for bytes (push-based notification)
         // Using flume instead of smol::channel because flume is executor-agnostic
         // and properly wakes GPUI's async executor when data arrives
-        let (bytes_tx, bytes_rx) = flume::unbounded::<Vec<u8>>();
+        // Bounded: a flood of output (cat of a huge file) waits for the UI instead of piling up in memory.
+        let (bytes_tx, bytes_rx) = flume::bounded::<Vec<u8>>(256);
 
         // Spawn background thread to read from stdout
         // This thread sends bytes through the async channel
@@ -507,8 +539,19 @@ impl TerminalView {
                 match bytes_rx.recv_async().await {
                     Ok(bytes) => {
                         // Process bytes and notify the view
+                        // Take everything already waiting, so a burst costs one repaint.
+                        let mut bytes = bytes;
+                        while bytes.len() < (1 << 20) {
+                            match bytes_rx.try_recv() {
+                                Ok(more) => bytes.extend_from_slice(&more),
+                                Err(_) => break,
+                            }
+                        }
                         let result = this.update(cx, |view: &mut Self, cx: &mut Context<Self>| {
                             view.state.process_bytes(&bytes);
+                            // Here, not only when painted: a tab in the background or a
+                            // minimized tile still renames itself and still closes on exit.
+                            view.process_events(cx);
                             cx.notify();
                         });
                         if result.is_err() {
@@ -520,7 +563,8 @@ impl TerminalView {
                         // Channel closed - PTY has finished, send Exit event
                         let _ = exit_event_tx.send(TerminalEvent::Exit);
                         // Notify view to process the Exit event
-                        let _ = this.update(cx, |_view, cx: &mut Context<Self>| {
+                        let _ = this.update(cx, |view, cx: &mut Context<Self>| {
+                            view.process_events(cx);
                             cx.notify();
                         });
                         break;
@@ -546,6 +590,13 @@ impl TerminalView {
             scroll_accum: 0.0,
             geom: std::rc::Rc::new(std::cell::Cell::new((Bounds::default(), 8.0, 16.0))),
             selecting: false,
+            reported_button: None,
+            reported_cell: None,
+            told_focus: None,
+            pending_size: Default::default(),
+            focus_watched: false,
+            nudge: Default::default(),
+            sized: Default::default(),
             mute,
         }
     }
@@ -556,6 +607,12 @@ impl TerminalView {
         self.mute.store(true, Ordering::SeqCst);
         self.state.process_bytes(bytes);
         self.mute.store(false, Ordering::SeqCst);
+    }
+
+    /// After a replay: once the first paint has sized the grid, tell the PTY a size one row off
+    /// and then the real one, so the program running in it redraws for this window.
+    pub fn redraw_once_sized(&mut self) {
+        self.nudge.set(true);
     }
 
     /// Set a callback to be invoked when the terminal is resized.
@@ -622,7 +679,7 @@ impl TerminalView {
     /// ```
     pub fn with_bell_callback(
         mut self,
-        callback: impl Fn(&mut Window, &mut Context<TerminalView>) + 'static,
+        callback: impl Fn(&mut Context<TerminalView>) + 'static,
     ) -> Self {
         self.bell_callback = Some(Box::new(callback));
         self
@@ -646,7 +703,7 @@ impl TerminalView {
     /// ```
     pub fn with_title_callback(
         mut self,
-        callback: impl Fn(&mut Window, &mut Context<TerminalView>, &str) + 'static,
+        callback: impl Fn(&mut Context<TerminalView>, &str) + 'static,
     ) -> Self {
         self.title_callback = Some(Box::new(callback));
         self
@@ -670,7 +727,7 @@ impl TerminalView {
     /// ```
     pub fn with_clipboard_store_callback(
         mut self,
-        callback: impl Fn(&mut Window, &mut Context<TerminalView>, &str) + 'static,
+        callback: impl Fn(&mut Context<TerminalView>, &str) + 'static,
     ) -> Self {
         self.clipboard_store_callback = Some(Box::new(callback));
         self
@@ -694,7 +751,7 @@ impl TerminalView {
     /// ```
     pub fn with_exit_callback(
         mut self,
-        callback: impl Fn(&mut Window, &mut Context<TerminalView>) + 'static,
+        callback: impl Fn(&mut Context<TerminalView>) + 'static,
     ) -> Self {
         self.exit_callback = Some(Box::new(callback));
         self
@@ -710,7 +767,7 @@ impl TerminalView {
         mut stdout_reader: R,
         bytes_tx: flume::Sender<Vec<u8>>,
     ) {
-        let mut buffer = [0u8; 4096];
+        let mut buffer = [0u8; 16384];
         let debug = cfg!(debug_assertions) && std::env::var_os("HG_DEBUG").is_some();
 
         loop {
@@ -744,7 +801,7 @@ impl TerminalView {
     /// Converts GPUI keystrokes to terminal escape sequences and writes them
     /// to the stdin writer. If a key handler is set and returns true, the event
     /// is consumed and not sent to the terminal.
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // Check if key handler wants to consume this event
         if let Some(ref handler) = self.key_handler
             && handler(event)
@@ -752,7 +809,15 @@ impl TerminalView {
             return; // Event consumed by handler
         }
 
-        if let Some(bytes) = keystroke_to_bytes(&event.keystroke, self.state.mode()) {
+        let mode = self.state.mode();
+        if let Some(scroll) = history_scroll(&event.keystroke, mode) {
+            self.state.with_term_mut(|t| t.scroll_display(scroll));
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if let Some(bytes) = keystroke_to_bytes(&event.keystroke, mode) {
             self.state.with_term_mut(|t| {
                 t.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
                 t.selection = None;
@@ -760,6 +825,8 @@ impl TerminalView {
             let mut writer = self.stdin_writer.lock();
             let _ = writer.write_all(&bytes);
             let _ = writer.flush();
+            // Input may have no echo, e.g. at a password prompt.
+            cx.notify();
         }
     }
 
@@ -790,6 +857,87 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Viewport cell under a window position: (column, row), both 0-based.
+    fn cell_at(&self, pos: Point<Pixels>) -> (usize, usize) {
+        let (b, cw, ch) = self.geom.get();
+        let pad = self.config.padding;
+        let x: f32 = (pos.x - b.origin.x - pad.left).into();
+        let y: f32 = (pos.y - b.origin.y - pad.top).into();
+        let col = ((x / cw).max(0.0) as usize).min(self.state.cols().max(1) - 1);
+        let row = ((y / ch).max(0.0) as usize).min(self.state.rows().max(1) - 1);
+        (col, row)
+    }
+
+    /// True when the application asked for mouse events and Shift is not held (Shift keeps the
+    /// mouse for selecting text, as in other terminals).
+    fn mouse_reporting(&self, modifiers: &Modifiers) -> bool {
+        use alacritty_terminal::term::TermMode;
+        !modifiers.shift && self.state.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Send one mouse event to the application, SGR-encoded when it asked for that.
+    fn report_mouse(&mut self, code: u8, pressed: bool, cell: (usize, usize), modifiers: &Modifiers) {
+        use alacritty_terminal::term::TermMode;
+        let mods = crate::mouse::encode_modifiers(false, modifiers.alt, modifiers.control);
+        let (col, row) = cell;
+        let bytes = if self.state.mode().contains(TermMode::SGR_MOUSE) {
+            format!("\x1b[<{};{};{}{}", code | mods, col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes()
+        } else {
+            // Legacy encoding: one byte per coordinate, so it stops at column and row 223.
+            if col >= 223 || row >= 223 {
+                return;
+            }
+            let cb = if pressed { code } else { 3 } | mods;
+            vec![0x1b, b'[', b'M', 32 + cb, 33 + col as u8, 33 + row as u8]
+        };
+        self.send_input(&bytes);
+    }
+
+    fn button_code(button: MouseButton) -> Option<u8> {
+        match button {
+            MouseButton::Left => Some(0),
+            MouseButton::Middle => Some(1),
+            MouseButton::Right => Some(2),
+            _ => None,
+        }
+    }
+
+    /// The link under a grid point: an OSC 8 hyperlink, or a URL found in the text (followed
+    /// across wrapped lines).
+    fn url_at(&self, point: alacritty_terminal::index::Point) -> Option<String> {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::Flags;
+        self.state.with_term(|t| {
+            let grid = t.grid();
+            if let Some(link) = grid[point].hyperlink() {
+                return Some(link.uri().to_string());
+            }
+            let cols = grid.columns();
+            let wraps = |line: Line| grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let (top, bottom) = (grid.topmost_line(), grid.bottommost_line());
+            let mut first = point.line;
+            while first > top && point.line.0 - first.0 < 12 && wraps(first - 1) {
+                first -= 1;
+            }
+            let mut last = point.line;
+            while last < bottom && last.0 - point.line.0 < 12 && wraps(last) {
+                last += 1;
+            }
+            let mut text: Vec<char> = Vec::new();
+            let mut line = first;
+            while line <= last {
+                for c in 0..cols {
+                    let cell = &grid[line][Column(c)];
+                    text.push(if cell.c == '\0' { ' ' } else { cell.c });
+                }
+                line += 1;
+            }
+            let index = ((point.line.0 - first.0) as usize) * cols + point.column.0;
+            find_url(&text, index)
+        })
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -798,39 +946,77 @@ impl TerminalView {
     ) {
         use alacritty_terminal::selection::{Selection, SelectionType};
         window.focus(&self.focus_handle);
-        let (point, side) = self.point_at(event.position);
-        let ty = match event.click_count {
-            0 | 1 => SelectionType::Simple,
-            2 => SelectionType::Semantic,
-            _ => SelectionType::Lines,
-        };
-        self.state.with_term_mut(|t| t.selection = Some(Selection::new(ty, point, side)));
-        self.selecting = true;
-        cx.notify();
-    }
-
-    fn on_right_mouse_down(
-        &mut self,
-        _event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        window.focus(&self.focus_handle);
-        if let Some(text) = self.selection_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.clear_selection(cx);
-        } else if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-            self.paste(&text, cx);
+        // Ctrl+click opens the link under the pointer.
+        if event.button == MouseButton::Left && event.modifiers.control {
+            let (point, _) = self.point_at(event.position);
+            if let Some(url) = self.url_at(point) {
+                cx.open_url(&url);
+                return;
+            }
+        }
+        if self.mouse_reporting(&event.modifiers) {
+            if let Some(code) = Self::button_code(event.button) {
+                let cell = self.cell_at(event.position);
+                self.report_mouse(code, true, cell, &event.modifiers);
+                self.reported_button = Some(event.button);
+                self.reported_cell = Some(cell);
+            }
+            return;
+        }
+        match event.button {
+            MouseButton::Left => {
+                let (point, side) = self.point_at(event.position);
+                if event.modifiers.shift && self.state.with_term(|t| t.selection.is_some()) {
+                    // Shift+click stretches the selection to here.
+                    self.state.with_term_mut(|t| {
+                        if let Some(sel) = t.selection.as_mut() {
+                            sel.update(point, side);
+                        }
+                    });
+                } else {
+                    let ty = match event.click_count {
+                        0 | 1 => SelectionType::Simple,
+                        2 => SelectionType::Semantic,
+                        _ => SelectionType::Lines,
+                    };
+                    self.state.with_term_mut(|t| t.selection = Some(Selection::new(ty, point, side)));
+                }
+                self.selecting = true;
+                cx.notify();
+            }
+            MouseButton::Right => {
+                // Right click: copy the selection, or paste when nothing is selected.
+                if let Some(text) = self.selection_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.clear_selection(cx);
+                } else if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    self.paste(&text, cx);
+                }
+            }
+            MouseButton::Middle => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    self.paste(&text, cx);
+                }
+            }
+            _ => {}
         }
     }
 
     fn on_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
+        event: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.selecting {
+        if self.reported_button == Some(event.button) {
+            self.reported_button = None;
+            if let Some(code) = Self::button_code(event.button) {
+                let cell = self.cell_at(event.position);
+                self.report_mouse(code, false, cell, &event.modifiers);
+            }
+            return;
+        }
+        if event.button != MouseButton::Left || !self.selecting {
             return;
         }
         self.selecting = false;
@@ -847,8 +1033,29 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use alacritty_terminal::term::TermMode;
+        if !self.selecting && self.mouse_reporting(&event.modifiers) {
+            let mode = self.state.mode();
+            let held = event.pressed_button.and_then(Self::button_code);
+            let wanted = mode.contains(TermMode::MOUSE_MOTION) || (mode.contains(TermMode::MOUSE_DRAG) && held.is_some());
+            let cell = self.cell_at(event.position);
+            if wanted && self.reported_cell != Some(cell) {
+                self.reported_cell = Some(cell);
+                self.report_mouse(32 + held.unwrap_or(3), true, cell, &event.modifiers);
+            }
+            return;
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
+        }
+        // Dragging past the top or bottom edge scrolls the history along with the selection.
+        let (b, _, ch) = self.geom.get();
+        let pad = self.config.padding;
+        let y: f32 = (event.position.y - b.origin.y - pad.top).into();
+        let rows = self.state.rows() as f32;
+        let beyond = if y < 0.0 { 1 } else if y > rows * ch { -1 } else { 0 };
+        if beyond != 0 {
+            self.state.with_term_mut(|t| t.scroll_display(alacritty_terminal::grid::Scroll::Delta(beyond)));
         }
         let (point, side) = self.point_at(event.position);
         self.state.with_term_mut(|t| {
@@ -859,9 +1066,8 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Handle scroll events.
-    ///
-    /// Currently a placeholder for future scrollback support.
+    /// Wheel: mouse events for applications that asked for them, arrow keys on the alternate
+    /// screen (less, man, vim), the scrollback otherwise.
     fn on_scroll(
         &mut self,
         event: &ScrollWheelEvent,
@@ -881,13 +1087,18 @@ impl TerminalView {
         }
         self.scroll_accum -= n as f32;
         let mode = self.state.mode();
-        if mode.contains(TermMode::ALT_SCREEN) {
-            // Full-screen apps (vim, less, TUIs) get arrow keys, like most terminals do.
+        if self.mouse_reporting(&event.modifiers) {
+            let cell = self.cell_at(event.position);
+            let code = if n > 0 { 64 } else { 65 };
+            for _ in 0..n.unsigned_abs().min(12) {
+                self.report_mouse(code, true, cell, &event.modifiers);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN) && !event.modifiers.shift {
             let up: &[u8] = if mode.contains(TermMode::APP_CURSOR) { b"\x1bOA" } else { b"\x1b[A" };
             let down: &[u8] = if mode.contains(TermMode::APP_CURSOR) { b"\x1bOB" } else { b"\x1b[B" };
             let seq = if n > 0 { up } else { down };
             let mut writer = self.stdin_writer.lock();
-            for _ in 0..n.unsigned_abs() {
+            for _ in 0..n.unsigned_abs().min(12) {
                 let _ = writer.write_all(seq);
             }
             let _ = writer.flush();
@@ -903,7 +1114,7 @@ impl TerminalView {
     /// This method drains all available events from the event receiver
     /// and handles them appropriately. Note: bytes are processed in the
     /// async reader task, not here.
-    fn process_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn process_events(&mut self, cx: &mut Context<Self>) {
         // Process terminal events (from alacritty event proxy)
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
@@ -912,17 +1123,17 @@ impl TerminalView {
                 }
                 TerminalEvent::Bell => {
                     if let Some(ref callback) = self.bell_callback {
-                        callback(window, cx);
+                        callback(cx);
                     }
                 }
                 TerminalEvent::Title(title) => {
                     if let Some(ref callback) = self.title_callback {
-                        callback(window, cx, &title);
+                        callback(cx, &title);
                     }
                 }
                 TerminalEvent::ClipboardStore(text) => {
                     if let Some(ref callback) = self.clipboard_store_callback {
-                        callback(window, cx, &text);
+                        callback(cx, &text);
                     }
                 }
                 TerminalEvent::ClipboardLoad => {
@@ -931,7 +1142,7 @@ impl TerminalView {
                 }
                 TerminalEvent::Exit => {
                     if let Some(ref callback) = self.exit_callback {
-                        callback(window, cx);
+                        callback(cx);
                     }
                 }
             }
@@ -943,7 +1154,10 @@ impl TerminalView {
         use alacritty_terminal::term::TermMode;
         let bracketed = self.state.mode().contains(TermMode::BRACKETED_PASTE);
         let body = text.replace("\r\n", "\r").replace('\n', "\r");
-        self.state.with_term_mut(|t| t.scroll_display(alacritty_terminal::grid::Scroll::Bottom));
+        self.state.with_term_mut(|t| {
+            t.scroll_display(Scroll::Bottom);
+            t.selection = None;
+        });
         let mut writer = self.stdin_writer.lock();
         if bracketed {
             let _ = writer.write_all(b"\x1b[200~");
@@ -1018,6 +1232,7 @@ impl TerminalView {
         self.renderer.font_size = config.font_size;
         self.renderer.line_height_multiplier = config.line_height_multiplier;
         self.renderer.palette = config.colors.clone();
+        self.renderer.clear = config.clear_background;
 
         // Store the new config
         self.config = config;
@@ -1045,16 +1260,35 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Process any pending events
-        self.process_events(window, cx);
+        self.process_events(cx);
 
         // Get terminal state and renderer for rendering
         let state_arc = self.state.term_arc();
         let renderer = self.renderer.clone();
         let resize_callback = self.resize_callback.clone();
         let padding = self.config.padding;
+        if !self.focus_watched {
+            // The cursor is solid or hollow by focus: repaint when it changes hands.
+            self.focus_watched = true;
+            let handle = self.focus_handle.clone();
+            cx.on_focus(&handle, window, |_, _, cx| cx.notify()).detach();
+            cx.on_blur(&handle, window, |_, _, cx| cx.notify()).detach();
+        }
         let focused = self.focus_handle.is_focused(window);
+        if self.told_focus != Some(focused) {
+            // Applications that asked (vim, tmux, Claude Code) hear when the terminal gains or
+            // loses the keyboard.
+            let first = self.told_focus.is_none();
+            self.told_focus = Some(focused);
+            if !first && self.state.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT) {
+                self.send_input(if focused { b"\x1b[I" } else { b"\x1b[O" });
+            }
+        }
         let geom = self.geom.clone();
-        let bg = self.config.colors.background();
+        let pending_size = self.pending_size.clone();
+        let sized = self.sized.clone();
+        let nudge = self.nudge.clone();
+        let bg = if self.config.clear_background { gpui::transparent_black() } else { self.config.colors.background() };
 
         div()
             .size_full()
@@ -1062,8 +1296,12 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .child(
@@ -1115,16 +1353,38 @@ impl Render for TerminalView {
                             }
                         }
 
-                        // Resize terminal if dimensions changed
+                        // Resize the grid and the PTY once the size has held still for a moment.
                         let mut term = state_arc.lock();
-                        let current_cols = term.columns();
-                        let current_rows = term.screen_lines();
-                        if cols != current_cols || rows != current_rows {
-                            // Notify the PTY about the resize
-                            if let Some(ref callback) = resize_callback {
-                                callback(cols, rows);
+                        let current = (term.columns(), term.screen_lines());
+                        if (cols, rows) == current {
+                            pending_size.set(None);
+                            sized.set(true);
+                            if nudge.replace(false) {
+                                if let Some(ref callback) = resize_callback {
+                                    callback(cols, rows.saturating_sub(1).max(1));
+                                    callback(cols, rows);
+                                }
                             }
-                            term.resize(TermSize { cols, rows });
+                        } else {
+                            let now = std::time::Instant::now();
+                            let since = match pending_size.get() {
+                                Some((c, r, t)) if (c, r) == (cols, rows) => t,
+                                _ => now,
+                            };
+                            if !sized.get() || now.duration_since(since) >= std::time::Duration::from_millis(70) {
+                                if let Some(ref callback) = resize_callback {
+                                    callback(cols, rows);
+                                }
+                                term.resize(TermSize { cols, rows });
+                                pending_size.set(None);
+                                sized.set(true);
+                                // The size changed anyway: the program redraws on its own.
+                                nudge.set(false);
+                            } else {
+                                pending_size.set(Some((cols, rows, since)));
+                                // Come back to apply it even if nothing else repaints.
+                                window.request_animation_frame();
+                            }
                         }
 
                         // Paint the terminal with measured dimensions
@@ -1136,5 +1396,95 @@ impl Render for TerminalView {
     }
 }
 
-// Tests are omitted due to macro expansion issues with the test attribute
-// in this configuration. Integration tests can be added separately.
+/// The URL covering `index` in a line of characters, if any.
+pub(crate) fn find_url(text: &[char], index: usize) -> Option<String> {
+    const SCHEMES: [&str; 4] = ["https://", "http://", "file://", "ftp://"];
+    let ends_url = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '\'' | '`' | '│' | '┃' | '|');
+    let mut start = 0;
+    while start < text.len() && start <= index {
+        let rest = &text[start..];
+        let scheme = SCHEMES.iter().find(|s| rest.len() >= s.len() && s.chars().zip(rest).all(|(a, b)| a == *b));
+        let Some(scheme) = scheme else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + scheme.len();
+        while end < text.len() && !ends_url(text[end]) {
+            end += 1;
+        }
+        // Sentence punctuation after a link is not part of it; a closing bracket only when it
+        // has an opening one inside.
+        while end > start + scheme.len() {
+            let last = text[end - 1];
+            let url = &text[start..end];
+            let unbalanced = |open: char, close: char| {
+                url.iter().filter(|c| **c == close).count() > url.iter().filter(|c| **c == open).count()
+            };
+            let strip = matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
+                || (last == ')' && unbalanced('(', ')'))
+                || (last == ']' && unbalanced('[', ']'))
+                || (last == '}' && unbalanced('{', '}'));
+            if !strip {
+                break;
+            }
+            end -= 1;
+        }
+        if index < end && end > start + scheme.len() {
+            return Some(text[start..end].iter().collect());
+        }
+        start = end.max(start + 1);
+    }
+    None
+}
+
+// Leave full-screen applications in control of their own navigation keys.
+fn history_scroll(key: &Keystroke, mode: alacritty_terminal::term::TermMode) -> Option<Scroll> {
+    let m = &key.modifiers;
+    if !m.shift || m.control || m.alt || m.platform
+        || mode.contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+    {
+        return None;
+    }
+    match key.key.as_str() {
+        "pageup" => Some(Scroll::PageUp),
+        "pagedown" => Some(Scroll::PageDown),
+        "home" => Some(Scroll::Top),
+        "end" => Some(Scroll::Bottom),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_url, history_scroll, Keystroke, Scroll};
+    use alacritty_terminal::term::TermMode;
+
+    #[test]
+    fn scrollback_shortcuts_preserve_application_keys() {
+        let scroll = |s: &str| history_scroll(&Keystroke::parse(s).unwrap(), TermMode::empty());
+        assert!(matches!(scroll("shift-pageup"), Some(Scroll::PageUp)));
+        assert!(matches!(scroll("shift-pagedown"), Some(Scroll::PageDown)));
+        assert!(matches!(scroll("shift-home"), Some(Scroll::Top)));
+        assert!(matches!(scroll("shift-end"), Some(Scroll::Bottom)));
+        for key in ["home", "pageup", "ctrl-shift-end", "alt-shift-home", "shift-up"] {
+            assert!(scroll(key).is_none());
+        }
+        let key = Keystroke::parse("shift-pageup").unwrap();
+        assert!(history_scroll(&key, TermMode::ALT_SCREEN).is_none());
+    }
+
+    fn at(text: &str, index: usize) -> Option<String> {
+        find_url(&text.chars().collect::<Vec<_>>(), index)
+    }
+
+    #[test]
+    fn finds_the_url_under_the_pointer() {
+        let line = "see https://example.com/a?b=1, then (http://x.org/p_(q)) done";
+        assert_eq!(at(line, 6).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(at(line, 28).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(at(line, 29), None);
+        assert_eq!(at(line, 40).as_deref(), Some("http://x.org/p_(q)"));
+        assert_eq!(at(line, 1), None);
+        assert_eq!(at("https://", 2), None);
+    }
+}
